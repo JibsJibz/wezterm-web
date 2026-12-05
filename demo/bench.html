@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>wezterm-web — Vision &amp; Performance Benchmark</title>
+    <style>
+      :root {
+        --bg: #11111b;
+        --surface: #181825;
+        --surface-2: #1e1e2e;
+        --border: #313244;
+        --text: #cdd6f4;
+        --subtext: #a6adc8;
+        --muted: #6c7086;
+        --blue: #89b4fa;
+        --green: #a6e3a1;
+        --yellow: #f9e2af;
+        --red: #f38ba8;
+        --mauve: #cba6f7;
+        --teal: #94e2d5;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: var(--bg);
+        color: var(--text);
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+        font-size: 13px;
+        overflow: hidden;
+      }
+
+      .app {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        width: 100vw;
+      }
+
+      /* Header Bar */
+      .topbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        padding: 8px 12px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 700;
+        color: var(--text);
+        margin-right: 6px;
+        white-space: nowrap;
+      }
+
+      .brand-badge {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 6px;
+        border-radius: 4px;
+        background: rgba(137, 180, 250, 0.16);
+        color: var(--blue);
+        border: 1px solid rgba(137, 180, 250, 0.35);
+      }
+
+      .scenes {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px;
+      }
+
+      .btn {
+        background: var(--surface-2);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 5px 9px;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition: background 0.12s, border-color 0.12s;
+        white-space: nowrap;
+      }
+
+      .btn:hover:not(:disabled) {
+        background: #27273a;
+        border-color: #45475a;
+      }
+
+      .btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+
+      .btn.active {
+        background: rgba(137, 180, 250, 0.2);
+        border-color: var(--blue);
+        color: #ffffff;
+      }
+
+      .btn.primary {
+        background: rgba(166, 227, 161, 0.16);
+        border-color: rgba(166, 227, 161, 0.5);
+        color: var(--green);
+      }
+
+      .btn.primary:hover:not(:disabled) {
+        background: rgba(166, 227, 161, 0.26);
+      }
+
+      .btn.accent {
+        background: rgba(203, 166, 247, 0.16);
+        border-color: rgba(203, 166, 247, 0.5);
+        color: var(--mauve);
+      }
+
+      .btn.accent:hover:not(:disabled) {
+        background: rgba(203, 166, 247, 0.26);
+      }
+
+      .spacer {
+        flex: 1;
+      }
+
+      .controls {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+      }
+
+      select {
+        background: var(--surface-2);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 4px 7px;
+        font-size: 12px;
+      }
+
+      a.nav-link {
+        color: var(--subtext);
+        text-decoration: none;
+        font-size: 12px;
+        padding: 4px 8px;
+        border-radius: 6px;
+        border: 1px solid transparent;
+      }
+
+      a.nav-link:hover {
+        color: var(--text);
+        border-color: var(--border);
+      }
+
+      /* Telemetry Strip */
+      .hud {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        padding: 6px 12px;
+        background: #14141f;
+        border-bottom: 1px solid var(--border);
+        overflow-x: auto;
+        flex-shrink: 0;
+      }
+
+      .metric {
+        display: flex;
+        flex-direction: column;
+        min-width: 72px;
+      }
+
+      .metric-label {
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      .metric-value {
+        font-family: ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace;
+        font-size: 13px;
+        font-weight: 600;
+        color: var(--text);
+      }
+
+      .metric-value.good {
+        color: var(--green);
+      }
+
+      .metric-value.warn {
+        color: var(--yellow);
+      }
+
+      .metric-value.bad {
+        color: var(--red);
+      }
+
+      #sparkline {
+        width: 180px;
+        height: 28px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        flex-shrink: 0;
+      }
+
+      /* Main Workspace */
+      .main {
+        display: flex;
+        flex: 1;
+        min-height: 0;
+      }
+
+      .stage {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        background: var(--surface-2);
+      }
+
+      .scene-banner {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 7px 12px;
+        background: rgba(17, 17, 27, 0.65);
+        border-bottom: 1px solid var(--border);
+        font-size: 12px;
+      }
+
+      .scene-desc {
+        color: var(--subtext);
+        margin: 0 0 3px 0;
+      }
+
+      .scene-checklist {
+        margin: 0;
+        padding-left: 16px;
+        color: var(--teal);
+        font-size: 11.5px;
+        line-height: 1.45;
+      }
+
+      #terminal-wrap {
+        flex: 1;
+        min-height: 0;
+        padding: 10px;
+        overflow: auto;
+        display: flex;
+        align-items: flex-start;
+        justify-content: flex-start;
+        background: var(--surface-2);
+      }
+
+      #terminal {
+        width: 100%;
+        height: 100%;
+      }
+
+      #terminal.fixed-size {
+        width: auto;
+        height: auto;
+        border: 1px solid var(--border);
+        box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+      }
+
+      /* Right Inspector Sidebar */
+      .sidebar {
+        width: 420px;
+        flex-shrink: 0;
+        background: var(--surface);
+        border-left: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        overflow-y: auto;
+      }
+
+      .panel {
+        padding: 10px 12px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .panel-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-bottom: 8px;
+        gap: 8px;
+      }
+
+      .panel-title {
+        font-size: 12px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--subtext);
+      }
+
+      .pill {
+        font-size: 11px;
+        font-weight: 700;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-family: ui-monospace, 'JetBrains Mono', monospace;
+      }
+
+      .pill.pass {
+        background: rgba(166, 227, 161, 0.18);
+        color: var(--green);
+        border: 1px solid rgba(166, 227, 161, 0.4);
+      }
+
+      .pill.fail {
+        background: rgba(243, 139, 168, 0.18);
+        color: var(--red);
+        border: 1px solid rgba(243, 139, 168, 0.4);
+      }
+
+      .pill.idle {
+        background: rgba(108, 112, 134, 0.2);
+        color: var(--subtext);
+        border: 1px solid var(--border);
+      }
+
+      .check-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .check-item {
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 7px 9px;
+      }
+
+      .check-item.pass {
+        border-left: 3px solid var(--green);
+      }
+
+      .check-item.fail {
+        border-left: 3px solid var(--red);
+      }
+
+      .check-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        margin-bottom: 3px;
+      }
+
+      .check-name {
+        font-weight: 600;
+        font-size: 12px;
+      }
+
+      .check-status {
+        font-family: ui-monospace, 'JetBrains Mono', monospace;
+        font-size: 11px;
+        font-weight: 700;
+      }
+
+      .check-status.pass {
+        color: var(--green);
+      }
+
+      .check-status.fail {
+        color: var(--red);
+      }
+
+      .check-detail {
+        font-family: ui-monospace, 'JetBrains Mono', monospace;
+        font-size: 11px;
+        color: var(--subtext);
+        word-break: break-word;
+      }
+
+      table.results-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-family: ui-monospace, 'JetBrains Mono', monospace;
+        font-size: 11px;
+      }
+
+      table.results-table th,
+      table.results-table td {
+        text-align: right;
+        padding: 5px 4px;
+        border-bottom: 1px solid var(--border);
+        white-space: nowrap;
+      }
+
+      table.results-table th:first-child,
+      table.results-table td:first-child {
+        text-align: left;
+        font-family: inherit;
+      }
+
+      table.results-table th {
+        color: var(--muted);
+        font-weight: 600;
+      }
+
+      .empty-hint {
+        color: var(--muted);
+        font-size: 12px;
+        line-height: 1.5;
+      }
+
+      .status-line {
+        font-size: 11.5px;
+        color: var(--yellow);
+        min-height: 16px;
+        margin-bottom: 6px;
+      }
+
+      @media (max-width: 1024px) {
+        .main {
+          flex-direction: column;
+        }
+        .sidebar {
+          width: 100%;
+          max-height: 36vh;
+          border-left: none;
+          border-top: 1px solid var(--border);
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <header class="topbar">
+        <div class="brand">
+          <span>wezterm-web</span>
+          <span class="brand-badge">Vision Benchmark</span>
+        </div>
+
+        <div class="scenes" id="scene-buttons"></div>
+
+        <div class="spacer"></div>
+
+        <div class="controls">
+          <button class="btn primary" id="btn-checks" title="Run automated pixel-level visual artifact checks">
+            Run Visual Checks
+          </button>
+          <button class="btn accent" id="btn-suite" title="Run all animated benchmarks (3s each) + visual checks">
+            Run Full Suite
+          </button>
+          <button class="btn" id="btn-pause" title="Pause or resume animated benchmark">
+            Pause
+          </button>
+          <select id="select-grid" title="Terminal grid dimensions">
+            <option value="fit">Grid: Fit</option>
+            <option value="120x36" selected>Grid: 120×36</option>
+            <option value="80x24">Grid: 80×24</option>
+            <option value="160x48">Grid: 160×48</option>
+          </select>
+          <select id="select-cursor" title="Cursor style">
+            <option value="block" selected>Cursor: Block</option>
+            <option value="underline">Cursor: Underline</option>
+            <option value="bar">Cursor: Bar</option>
+          </select>
+          <button class="btn" id="btn-font-dec" title="Decrease font size">A-</button>
+          <button class="btn" id="btn-font-inc" title="Increase font size">A+</button>
+          <button class="btn" id="btn-png" title="Download current terminal canvas as PNG">
+            Save PNG
+          </button>
+          <a class="nav-link" href="/">Live PTY &rarr;</a>
+        </div>
+      </header>
+
+      <section class="hud" aria-label="Live performance telemetry">
+        <div class="metric">
+          <span class="metric-label">FPS</span>
+          <span class="metric-value" id="hud-fps">--</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Frame p50 / p95 / p99</span>
+          <span class="metric-value" id="hud-frame">--</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Jank (&gt;16.7ms)</span>
+          <span class="metric-value" id="hud-jank">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Write (WASM)</span>
+          <span class="metric-value" id="hud-write">--</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Throughput</span>
+          <span class="metric-value" id="hud-throughput">--</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Grid / DPR / Cell</span>
+          <span class="metric-value" id="hud-grid">--</span>
+        </div>
+        <canvas id="sparkline" width="360" height="56" title="Frame time sparkline (green line = 16.7ms / 60fps)"></canvas>
+      </section>
+
+      <main class="main">
+        <section class="stage">
+          <div class="scene-banner">
+            <div>
+              <p class="scene-desc" id="scene-desc"></p>
+              <ul class="scene-checklist" id="scene-checklist"></ul>
+            </div>
+          </div>
+          <div id="terminal-wrap">
+            <div id="terminal"></div>
+          </div>
+        </section>
+
+        <aside class="sidebar">
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">Visual Artifact Checks (Pixel)</span>
+              <span class="pill idle" id="checks-summary">Not run</span>
+            </div>
+            <div class="status-line" id="suite-status"></div>
+            <div class="check-list" id="check-list">
+              <div class="empty-hint">
+                Click <strong>Run Visual Checks</strong> to verify TrueColor RGB accuracy, cursor ghosting cleanup, dirty-row clears, wide-char half-overwrites, seams, undercurls, alt-screen restore, and selection highlight directly on the rendered canvas pixels.
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <span class="panel-title">Benchmark Suite Results</span>
+              <button class="btn" id="btn-copy-json" disabled>Copy JSON</button>
+            </div>
+            <div id="results-container">
+              <div class="empty-hint">
+                Click <strong>Run Full Suite</strong> to execute all animated stress scenes (3 seconds each) and record FPS, 1% low, frame-time percentiles, and throughput.
+              </div>
+            </div>
+          </div>
+        </aside>
+      </main>
+    </div>
+
+    <script type="module" src="./bench.ts"></script>
+  </body>
+</html>

@@ -140,6 +140,12 @@ export default defineConfig({
     outDir: resolve(__dirname, 'dist-demo'),
     emptyOutDir: true,
     target: 'es2022',
+    rollupOptions: {
+      input: {
+        main: resolve(__dirname, 'demo/index.html'),
+        bench: resolve(__dirname, 'demo/bench.html'),
+      },
+    },
   },
   server: {
     port: 5173,

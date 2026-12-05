@@ -69,9 +69,9 @@ export interface ITerminalOptions {
   cursorStyle?: CursorStyle;
   /** Font family CSS string (default: 'monospace'). */
   fontFamily?: string;
-  /** Font size in CSS pixels (default: 15). */
+  /** Font size in CSS pixels (default: 14). */
   fontSize?: number;
-  /** Line height multiplier (default: 1.2). */
+  /** Line height multiplier (default: 1.0, matching WezTerm and xterm.js). */
   lineHeight?: number;
   /** Extra horizontal letter spacing in pixels (default: 0). */
   letterSpacing?: number;

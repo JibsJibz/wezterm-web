@@ -16,7 +16,8 @@ use wezterm_surface::{CursorShape, CursorVisibility, SequenceNo};
 use wezterm_term::color::ColorPalette;
 use wezterm_term::{
     Alert, AlertHandler, Clipboard, ClipboardSelection, KeyCode, KeyModifiers, MouseButton,
-    MouseEncoding, MouseEvent, MouseEventKind, Terminal, TerminalConfiguration, TerminalSize,
+    MouseEncoding, MouseEvent, MouseEventKind, StableRowIndex, Terminal, TerminalConfiguration,
+    TerminalSize,
 };
 
 // ============================================================================
@@ -228,6 +229,9 @@ pub struct WezTermInstance {
     grapheme_pool: Vec<u8>,
     last_render_seqno: SequenceNo,
     last_viewport_offset: u32,
+    last_view_top_stable: Option<StableRowIndex>,
+    last_alt_screen: bool,
+    last_reverse_video: bool,
     last_cols: usize,
     last_rows: usize,
     force_full_render: bool,
@@ -310,6 +314,9 @@ impl WezTermInstance {
             grapheme_pool: Vec::with_capacity(1024),
             last_render_seqno: 0,
             last_viewport_offset: 0,
+            last_view_top_stable: None,
+            last_alt_screen: false,
+            last_reverse_video: false,
             last_cols: cols,
             last_rows: rows,
             force_full_render: true,
@@ -445,17 +452,44 @@ impl WezTermInstance {
         let size = self.terminal.get_size();
         let cols = size.cols;
         let rows = size.rows;
+        let is_alt_screen = self.terminal.is_alt_screen_active();
+        let reverse_video = self.terminal.get_reverse_video();
 
         let max_offset = self.scrollback_length();
         let clamped_offset = viewport_offset.min(max_offset);
+
+        let cursor = self.terminal.cursor_pos();
+        let next_cursor_x = cursor.x.min(u16::MAX as usize) as u16;
+        let next_cursor_y = (cursor.y + clamped_offset as i64) as i32;
+        let next_cursor_visible =
+            cursor.visibility == CursorVisibility::Visible && clamped_offset == 0;
+        let next_cursor_shape = encode_cursor_shape(cursor.shape);
+        let cursor_changed = next_cursor_x != self.cursor_x
+            || next_cursor_y != self.cursor_y
+            || next_cursor_visible != self.cursor_visible
+            || next_cursor_shape != self.cursor_shape;
+
+        let (total_lines, view_top, view_end, view_top_stable) = {
+            let screen = self.terminal.screen();
+            let total_lines = screen.scrollback_rows();
+            let live_top = total_lines.saturating_sub(rows);
+            let view_top = live_top.saturating_sub(clamped_offset as usize);
+            let view_end = (view_top + rows).min(total_lines);
+            let view_top_stable = screen.phys_to_stable_row_index(view_top);
+            (total_lines, view_top, view_end, view_top_stable)
+        };
+        let _ = total_lines;
 
         let full = self.force_full_render
             || palette_changed
             || cols != self.last_cols
             || rows != self.last_rows
-            || clamped_offset != self.last_viewport_offset;
+            || clamped_offset != self.last_viewport_offset
+            || self.last_view_top_stable != Some(view_top_stable)
+            || is_alt_screen != self.last_alt_screen
+            || reverse_video != self.last_reverse_video;
 
-        if !full && cur_seqno == self.last_render_seqno {
+        if !full && !cursor_changed && cur_seqno == self.last_render_seqno {
             return RENDER_CLEAN;
         }
 
@@ -467,7 +501,6 @@ impl WezTermInstance {
         }
 
         let palette = self.terminal.palette();
-        let reverse_video = self.terminal.get_reverse_video();
         let (default_fg_rgb, default_bg_rgb) = if reverse_video {
             (
                 srgba_to_rgb8(palette.background),
@@ -480,18 +513,12 @@ impl WezTermInstance {
             )
         };
 
-        let cursor = self.terminal.cursor_pos();
-        self.cursor_x = cursor.x.min(u16::MAX as usize) as u16;
-        self.cursor_y = (cursor.y + clamped_offset as i64) as i32;
-        self.cursor_visible =
-            cursor.visibility == CursorVisibility::Visible && clamped_offset == 0;
-        self.cursor_shape = encode_cursor_shape(cursor.shape);
+        self.cursor_x = next_cursor_x;
+        self.cursor_y = next_cursor_y;
+        self.cursor_visible = next_cursor_visible;
+        self.cursor_shape = next_cursor_shape;
 
-        let screen = self.terminal.screen();
-        let total_lines = screen.scrollback_rows();
-        let live_top = total_lines.saturating_sub(rows);
-        let view_top = live_top.saturating_sub(clamped_offset as usize);
-        let view_end = (view_top + rows).min(total_lines);
+        let screen = self.terminal.screen_mut();
 
         // Rebuild grapheme pool on every dirty frame (typical terminal has very few multi-codepoint cells,
         // so rebuilding it keeps offsets compact and never leaks memory).
@@ -504,19 +531,21 @@ impl WezTermInstance {
         let render_cells = &mut self.render_cells;
         let dirty_rows = &mut self.dirty_rows;
         let grapheme_pool = &mut self.grapheme_pool;
-        let mut any_dirty = full;
+        let mut any_dirty = full || cursor_changed;
 
-        screen.with_phys_lines(view_top..view_end, |lines| {
+        // Note: use `with_phys_lines_mut` instead of `with_phys_lines` because upstream
+        // `Screen::with_phys_lines` omits subtracting `first.len()` when indexing the second
+        // slice of a wrapped `VecDeque` (which panics once scrollback hits capacity).
+        screen.with_phys_lines_mut(view_top..view_end, |lines| {
             for (row_idx, line) in lines.iter().enumerate() {
                 if row_idx >= rows {
                     break;
                 }
                 let row_dirty = full || line.changed_since(last_seqno);
+                dirty_rows[row_idx] = u8::from(row_dirty);
                 if row_dirty {
-                    dirty_rows[row_idx] = 1;
                     any_dirty = true;
                 } else if !need_rebuild_all {
-                    dirty_rows[row_idx] = 0;
                     continue;
                 }
 
@@ -681,6 +710,9 @@ impl WezTermInstance {
 
         self.last_render_seqno = cur_seqno;
         self.last_viewport_offset = clamped_offset;
+        self.last_view_top_stable = Some(view_top_stable);
+        self.last_alt_screen = is_alt_screen;
+        self.last_reverse_video = reverse_video;
         self.last_cols = cols;
         self.last_rows = rows;
         self.force_full_render = false;
@@ -1363,16 +1395,15 @@ pub unsafe extern "C" fn wezterm_get_line_text(
         return 0;
     }
     let mut written = 0usize;
-    screen.with_phys_lines(idx..idx + 1, |lines| {
-        if let Some(line) = lines.first() {
-            let text = line.as_str();
-            let bytes = text.as_bytes();
-            let copy_len = bytes.len().min(max_len);
-            let out = slice::from_raw_parts_mut(out_ptr, copy_len);
-            out.copy_from_slice(&bytes[..copy_len]);
-            written = copy_len;
-        }
-    });
+    let lines = screen.lines_in_phys_range(idx..idx + 1);
+    if let Some(line) = lines.first() {
+        let text = line.as_str();
+        let bytes = text.as_bytes();
+        let copy_len = bytes.len().min(max_len);
+        let out = slice::from_raw_parts_mut(out_ptr, copy_len);
+        out.copy_from_slice(&bytes[..copy_len]);
+        written = copy_len;
+    }
     written
 }
 
@@ -1389,12 +1420,11 @@ pub unsafe extern "C" fn wezterm_get_line_is_wrapped(
     if idx >= screen.scrollback_rows() {
         return 0;
     }
-    let mut wrapped = false;
-    screen.with_phys_lines(idx..idx + 1, |lines| {
-        if let Some(line) = lines.first() {
-            wrapped = line.last_cell_was_wrapped();
-        }
-    });
+    let lines = screen.lines_in_phys_range(idx..idx + 1);
+    let wrapped = lines
+        .first()
+        .map(|line| line.last_cell_was_wrapped())
+        .unwrap_or(false);
     u32::from(wrapped)
 }
 
@@ -1422,24 +1452,23 @@ pub unsafe extern "C" fn wezterm_get_hyperlink_at(
         return 0;
     }
     let mut written = 0usize;
-    screen.with_phys_lines(phys_row..phys_row + 1, |lines| {
-        if let Some(line) = lines.first() {
-            for cell in line.visible_cells() {
-                let start = cell.cell_index();
-                let end = start + cell.width().max(1);
-                if (col as usize) >= start && (col as usize) < end {
-                    if let Some(link) = cell.attrs().hyperlink() {
-                        let bytes = link.uri().as_bytes();
-                        let copy_len = bytes.len().min(max_len);
-                        let out = slice::from_raw_parts_mut(out_ptr, copy_len);
-                        out.copy_from_slice(&bytes[..copy_len]);
-                        written = copy_len;
-                    }
-                    break;
+    let lines = screen.lines_in_phys_range(phys_row..phys_row + 1);
+    if let Some(line) = lines.first() {
+        for cell in line.visible_cells() {
+            let start = cell.cell_index();
+            let end = start + cell.width().max(1);
+            if (col as usize) >= start && (col as usize) < end {
+                if let Some(link) = cell.attrs().hyperlink() {
+                    let bytes = link.uri().as_bytes();
+                    let copy_len = bytes.len().min(max_len);
+                    let out = slice::from_raw_parts_mut(out_ptr, copy_len);
+                    out.copy_from_slice(&bytes[..copy_len]);
+                    written = copy_len;
                 }
+                break;
             }
         }
-    });
+    }
     written
 }
 
@@ -1541,9 +1570,74 @@ mod tests {
         inst.render_update(0);
         assert_eq!(inst.render_cells[0].codepoint, 'A' as u32);
 
-        // Return to primary screen
+        // Return to primary screen — must trigger full redraw to restore primary rows
         inst.write(b"\x1b[?1049l");
         assert!(!inst.terminal.is_alt_screen_active());
+        assert_eq!(inst.render_update(0), RENDER_DIRTY_FULL);
+        assert_eq!(inst.render_cells[0].codepoint, 'l' as u32);
+    }
+
+    #[test]
+    fn test_bottom_scroll_updates_all_viewport_rows() {
+        let mut inst = WezTermInstance::new(20, 4, 3);
+        let row_text = |inst: &WezTermInstance, row: usize| -> String {
+            let start = row * 20;
+            inst.render_cells[start..start + 20]
+                .iter()
+                .map(|c| char::from_u32(c.codepoint).unwrap_or(' '))
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        };
+
+        // Fill all 4 visible rows without scrolling yet
+        inst.write(b"line0\r\nline1\r\nline2\r\nline3");
+        assert_eq!(inst.render_update(0), RENDER_DIRTY_FULL);
+        assert_eq!(row_text(&inst, 0), "line0");
+        assert_eq!(row_text(&inst, 1), "line1");
+        assert_eq!(row_text(&inst, 2), "line2");
+        assert_eq!(row_text(&inst, 3), "line3");
+
+        // Scroll by 2 lines at bottom (like running `ls`) — top rows must scroll up
+        inst.write(b"\r\nls_a\r\nls_b");
+        assert_eq!(inst.render_update(0), RENDER_DIRTY_FULL);
+        assert_eq!(inst.dirty_rows, vec![1, 1, 1, 1]);
+        assert_eq!(row_text(&inst, 0), "line2");
+        assert_eq!(row_text(&inst, 1), "line3");
+        assert_eq!(row_text(&inst, 2), "ls_a");
+        assert_eq!(row_text(&inst, 3), "ls_b");
+
+        // Push past scrollback capacity (scrollback=3, rows=4) so total_lines stays capped
+        for i in 0..8 {
+            inst.write(format!("\r\nmore_{i}").as_bytes());
+            assert_eq!(inst.render_update(0), RENDER_DIRTY_FULL);
+            assert_eq!(inst.dirty_rows, vec![1, 1, 1, 1]);
+            assert_eq!(row_text(&inst, 3), format!("more_{i}"));
+        }
+        assert_eq!(row_text(&inst, 0), "more_4");
+        assert_eq!(row_text(&inst, 1), "more_5");
+        assert_eq!(row_text(&inst, 2), "more_6");
+        assert_eq!(row_text(&inst, 3), "more_7");
+    }
+
+    #[test]
+    fn test_cursor_only_move_and_reverse_video_mark_dirty() {
+        let mut inst = WezTermInstance::new(20, 4, 10);
+        inst.write(b"hello");
+        assert_eq!(inst.render_update(0), RENDER_DIRTY_FULL);
+        assert_eq!(inst.render_update(0), RENDER_CLEAN);
+
+        // Move cursor without changing any cell text
+        inst.write(b"\x1b[1;2H");
+        assert_eq!(inst.render_update(0), RENDER_DIRTY_PARTIAL);
+        assert_eq!(inst.cursor_x, 1);
+        assert_eq!(inst.cursor_y, 0);
+
+        // Toggle reverse video (DECSCNM)
+        inst.write(b"\x1b[?5h");
+        assert_eq!(inst.render_update(0), RENDER_DIRTY_FULL);
+        inst.write(b"\x1b[?5l");
+        assert_eq!(inst.render_update(0), RENDER_DIRTY_FULL);
     }
 
     #[test]

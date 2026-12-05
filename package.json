@@ -27,6 +27,7 @@
     "build": "npm run build:wasm && npm run build:lib && npm run build:demo && npm run build:pty",
     "pty": "cargo run --manifest-path crates/wezterm-pty-server/Cargo.toml --release --",
     "dev": "node scripts/dev.mjs",
+    "bench": "node scripts/bench.mjs",
     "typecheck": "tsc --noEmit",
     "test:rust": "cargo test --manifest-path crates/wezterm-wasm/Cargo.toml && cargo test --manifest-path crates/wezterm-pty-server/Cargo.toml",
     "test:ts": "node --test test/wasm.test.mjs",

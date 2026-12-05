@@ -82,6 +82,13 @@ npm test
 #    Automatically reads ~/.config/wezterm/wezterm.lua for color scheme, font,
 #    font_size, padding, cursor style, scrollback, and default_prog!
 npm run dev
+
+# 5. Launch the in-browser Vision & Performance Benchmark (/bench.html)
+#    Includes a static visual artifact gallery, 5 animated Canvas 2D stress
+#    scenes with live FPS/p50/p95/p99 telemetry, and 8 automated pixel-level
+#    visual artifact assertions (TrueColor, cursor ghosting, dirty clears,
+#    wide CJK half-overwrites, seams, undercurls, alt screen, selection).
+npm run bench
 ```
 
 ### Local PTY WebSocket Server (`crates/wezterm-pty-server`)

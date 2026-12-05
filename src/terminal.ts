@@ -109,7 +109,7 @@ export class Terminal implements ITerminalLike, IDisposable {
       cursorStyle: options.cursorStyle ?? 'block',
       fontFamily: options.fontFamily ?? DEFAULT_FONT_FAMILY,
       fontSize: options.fontSize ?? 14,
-      lineHeight: options.lineHeight ?? 1.25,
+      lineHeight: options.lineHeight ?? 1.0,
       letterSpacing: options.letterSpacing ?? 0,
       scrollback: options.scrollback ?? 3500,
       theme: mergedTheme,

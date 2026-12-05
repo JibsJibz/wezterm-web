@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import {
   init,
   Terminal,
+  CanvasRenderer,
+  DEFAULT_THEME,
   CELL_FLAG_BOLD,
   CELL_FLAG_CUSTOM_UNDERLINE_COLOR,
   CELL_FLAG_GRAPHEME,
@@ -201,4 +203,241 @@ test('Modes, alternate screen, scrollback, bracketed paste, and Kitty keyboard p
   assert.equal(term.rows, 30);
 
   term.dispose();
+});
+
+test('Scrolling at bottom of viewport marks full frame dirty and shifts all rows up', async () => {
+  await init(await readFile(wasmPath));
+  const term = new Terminal({ cols: 20, rows: 4, scrollback: 3 });
+
+  const readRow = (snap, row) => {
+    let s = '';
+    const base = row * snap.cols * RENDER_CELL_STRIDE;
+    for (let c = 0; c < snap.cols; c++) {
+      const cp = snap.cellsData.getUint32(base + c * RENDER_CELL_STRIDE, true);
+      s += String.fromCodePoint(cp || 0x20);
+    }
+    return s.trimEnd();
+  };
+
+  term.write('row0\r\nrow1\r\nrow2\r\nrow3');
+  const s1 = term.wasmHandle.renderUpdate(0);
+  assert.equal(s1.dirty, RENDER_DIRTY_FULL);
+  assert.deepEqual([readRow(s1, 0), readRow(s1, 1), readRow(s1, 2), readRow(s1, 3)], [
+    'row0',
+    'row1',
+    'row2',
+    'row3',
+  ]);
+  term.wasmHandle.renderMarkClean();
+
+  // Emit 2 more lines at the bottom (like `ls`) — top rows must scroll up
+  term.write('\r\nls_a\r\nls_b');
+  const s2 = term.wasmHandle.renderUpdate(0);
+  assert.equal(s2.dirty, RENDER_DIRTY_FULL);
+  assert.deepEqual(Array.from(s2.dirtyRows), [1, 1, 1, 1]);
+  assert.deepEqual([readRow(s2, 0), readRow(s2, 1), readRow(s2, 2), readRow(s2, 3)], [
+    'row2',
+    'row3',
+    'ls_a',
+    'ls_b',
+  ]);
+  term.wasmHandle.renderMarkClean();
+
+  // Push past scrollback capacity to verify VecDeque wraparound doesn't trap or stale-render
+  for (let i = 0; i < 6; i++) {
+    term.write(`\r\nout_${i}`);
+    const s = term.wasmHandle.renderUpdate(0);
+    assert.equal(s.dirty, RENDER_DIRTY_FULL);
+    assert.equal(readRow(s, 3), `out_${i}`);
+    term.wasmHandle.renderMarkClean();
+  }
+
+  term.dispose();
+});
+
+test('CanvasRenderer snaps cursor and clips rows to exact device pixels at fractional DPR', async () => {
+  await init(await readFile(wasmPath));
+
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+
+  try {
+    for (const dpr of [1.25, 1.5, 1.1]) {
+      const ops = [];
+      let transform = [1, 0, 0, 1, 0, 0];
+      let clipRect = null;
+      const stack = [];
+      let pendingPathRect = null;
+
+      const ctx = {
+        font: '',
+        fillStyle: '',
+        strokeStyle: '',
+        lineWidth: 1,
+        globalAlpha: 1,
+        textBaseline: 'alphabetic',
+        measureText: () => ({
+          width: 85,
+          fontBoundingBoxAscent: 15,
+          fontBoundingBoxDescent: 4,
+        }),
+        setTransform(a, b, c, d, e, f) {
+          transform = [a, b, c, d, e, f];
+        },
+        save() {
+          stack.push({ transform: [...transform], clipRect: clipRect ? { ...clipRect } : null });
+        },
+        restore() {
+          const prev = stack.pop();
+          if (prev) {
+            transform = prev.transform;
+            clipRect = prev.clipRect;
+          }
+        },
+        beginPath() {
+          pendingPathRect = null;
+        },
+        rect(x, y, w, h) {
+          pendingPathRect = {
+            x: x * transform[0] + transform[4],
+            y: y * transform[3] + transform[5],
+            w: w * transform[0],
+            h: h * transform[3],
+          };
+        },
+        clip() {
+          clipRect = pendingPathRect;
+        },
+        clearRect(x, y, w, h) {
+          ops.push({
+            op: 'clearRect',
+            x0: x * transform[0] + transform[4],
+            y0: y * transform[3] + transform[5],
+            x1: (x + w) * transform[0] + transform[4],
+            y1: (y + h) * transform[3] + transform[5],
+            clip: clipRect ? { ...clipRect } : null,
+          });
+        },
+        fillRect(x, y, w, h) {
+          ops.push({
+            op: 'fillRect',
+            fillStyle: this.fillStyle,
+            x0: x * transform[0] + transform[4],
+            y0: y * transform[3] + transform[5],
+            x1: (x + w) * transform[0] + transform[4],
+            y1: (y + h) * transform[3] + transform[5],
+            clip: clipRect ? { ...clipRect } : null,
+          });
+        },
+        strokeRect(x, y, w, h) {
+          ops.push({
+            op: 'strokeRect',
+            x0: x * transform[0] + transform[4],
+            y0: y * transform[3] + transform[5],
+            x1: (x + w) * transform[0] + transform[4],
+            y1: (y + h) * transform[3] + transform[5],
+            clip: clipRect ? { ...clipRect } : null,
+          });
+        },
+        fillText(_text, x, y) {
+          ops.push({
+            op: 'fillText',
+            x: x * transform[0] + transform[4],
+            y: y * transform[3] + transform[5],
+            clip: clipRect ? { ...clipRect } : null,
+          });
+        },
+        moveTo() {},
+        lineTo() {},
+        quadraticCurveTo() {},
+        stroke() {},
+      };
+
+      const canvas = {
+        style: {},
+        width: 0,
+        height: 0,
+        setAttribute() {},
+        getContext: () => ctx,
+      };
+
+      globalThis.window = { devicePixelRatio: dpr };
+      globalThis.document = { createElement: () => canvas };
+
+      const term = new Terminal({ cols: 20, rows: 6 });
+      const renderer = new CanvasRenderer({
+        fontFamily: 'monospace',
+        fontSize: 14,
+        lineHeight: 1.0,
+        letterSpacing: 0,
+        theme: DEFAULT_THEME,
+        cursorStyle: 'block',
+        cursorBlink: false,
+        allowTransparency: false,
+      });
+      renderer.resizeCanvas(20, 6);
+      const { height: cellH } = renderer.getCellMetrics();
+
+      // Initial full render, then Enter twice to land on row 2 (fractional start & end at dpr=1.25/1.1)
+      term.write('row0\r\nrow1\r\n');
+      const fullSnap = term.wasmHandle.renderUpdate(0);
+      renderer.render(fullSnap, {
+        forceFull: true,
+        focused: true,
+        cursorBlinkVisible: true,
+        selection: null,
+        viewportTopLine: 0,
+      });
+      term.wasmHandle.renderMarkClean();
+
+      // Simulate typing and deleting repeatedly on row 2 across all cursor styles + unfocused
+      const cases = [
+        { style: 'block', focused: true },
+        { style: 'bar', focused: true },
+        { style: 'underline', focused: true },
+        { style: 'block', focused: false },
+      ];
+      const row2Y0 = Math.round(2 * cellH * dpr);
+      const row2Y1 = Math.round(3 * cellH * dpr);
+
+      for (const tc of cases) {
+        renderer.updateOptions({ cursorStyle: tc.style });
+        for (const seq of ['a', 'b', '\b \b', '\b \b']) {
+          ops.length = 0;
+          term.write(seq);
+          const snap = term.wasmHandle.renderUpdate(0);
+          renderer.render(snap, {
+            forceFull: false,
+            focused: tc.focused,
+            cursorBlinkVisible: true,
+            selection: null,
+            viewportTopLine: 0,
+          });
+          term.wasmHandle.renderMarkClean();
+
+          // Every draw op during a partial update of row 2 must stay strictly within [row2Y0, row2Y1]
+          assert.ok(ops.length > 0);
+          for (const op of ops) {
+            if (op.op === 'fillRect' || op.op === 'clearRect' || op.op === 'strokeRect') {
+              assert.equal(op.y0, Math.round(op.y0), `non-integer y0=${op.y0} at dpr=${dpr} (${tc.style})`);
+              assert.equal(op.y1, Math.round(op.y1), `non-integer y1=${op.y1} at dpr=${dpr} (${tc.style})`);
+              assert.ok(
+                op.y0 >= row2Y0 && op.y1 <= row2Y1,
+                `${op.op} [${op.y0}, ${op.y1}] bled outside row 2 [${row2Y0}, ${row2Y1}] at dpr=${dpr} (${tc.style})`,
+              );
+            } else if (op.op === 'fillText') {
+              assert.ok(op.clip, `fillText must be clipped to row bounds at dpr=${dpr}`);
+              assert.equal(op.clip.y, row2Y0);
+              assert.equal(op.clip.y + op.clip.h, row2Y1);
+            }
+          }
+        }
+      }
+
+      term.dispose();
+    }
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+  }
 });

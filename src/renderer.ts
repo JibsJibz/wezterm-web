@@ -2,6 +2,7 @@
  * High-DPI 60fps HTML5 Canvas 2D renderer for WezTerm's packed RenderSnapshot.
  */
 
+import { drawCustomGlyph } from './custom-glyphs';
 import type { CellMetrics, CursorStyle, ITheme, SelectionCoords } from './types';
 import { DEFAULT_THEME } from './types';
 import {
@@ -168,6 +169,7 @@ export class CanvasRenderer {
 
     if (cols !== this.cols || rows !== this.rows) {
       this.resizeCanvas(cols, rows);
+      options.forceFull = true;
     }
 
     const currentDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
@@ -178,16 +180,22 @@ export class CanvasRenderer {
 
     const full = Boolean(options.forceFull) || snapshot.dirty === RENDER_DIRTY_FULL;
     const ctx = this.ctx;
+    const dpr = this.dpr;
+    const snap = (v: number) => Math.round(v * dpr) / dpr;
     const { width: cellW, height: cellH, baseline } = this.metrics;
     const defaultBgCss = u32ToRgbCss(snapshot.bgRgb);
+    const canvasW = this.canvas.width;
+    const canvasH = this.canvas.height;
 
     if (full) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
       if (this.options.allowTransparency) {
-        ctx.clearRect(0, 0, cols * cellW, rows * cellH);
+        ctx.clearRect(0, 0, canvasW, canvasH);
       } else {
         ctx.fillStyle = defaultBgCss;
-        ctx.fillRect(0, 0, cols * cellW, rows * cellH);
+        ctx.fillRect(0, 0, canvasW, canvasH);
       }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
 
     let minDirty = rows;
@@ -207,19 +215,27 @@ export class CanvasRenderer {
       if (row > maxDirty) maxDirty = row;
 
       const y = row * cellH;
+      const devY0 = Math.round(y * dpr);
+      const devY1 = Math.round((y + cellH) * dpr);
+      const devH = devY1 - devY0;
+      const ry0 = devY0 / dpr;
+      const ry1 = devY1 / dpr;
       const rowOffset = row * cols * RENDER_CELL_STRIDE;
 
-      // Clear row background
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+      // Clear row background in exact device pixels
       if (!full) {
         if (this.options.allowTransparency) {
-          ctx.clearRect(0, y, cols * cellW, cellH);
+          ctx.clearRect(0, devY0, canvasW, devH);
         } else {
           ctx.fillStyle = defaultBgCss;
-          ctx.fillRect(0, y, cols * cellW, cellH);
+          ctx.fillRect(0, devY0, canvasW, devH);
         }
       }
 
-      // Pass 1: Batched non-default cell backgrounds
+      // Pass 1: Batched non-default cell backgrounds in exact device pixels (no DPR seams)
       let col = 0;
       while (col < cols) {
         const off = rowOffset + col * RENDER_CELL_STRIDE;
@@ -246,12 +262,14 @@ export class CanvasRenderer {
             break;
           }
         }
+        const devBx0 = Math.round(col * cellW * dpr);
+        const devBx1 = Math.round((col + span) * cellW * dpr);
         ctx.fillStyle = rgbHex(r, g, b);
-        ctx.fillRect(col * cellW, y, span * cellW, cellH);
+        ctx.fillRect(devBx0, devY0, devBx1 - devBx0, devH);
         col += span;
       }
 
-      // Selection highlight pass (under text)
+      // Selection highlight pass (under text) in exact device pixels
       const physRow = options.viewportTopLine + row;
       let selStart = -1;
       let selEnd = -1;
@@ -259,10 +277,19 @@ export class CanvasRenderer {
         selStart = physRow === sel.startRow ? sel.startCol : 0;
         selEnd = physRow === sel.endRow ? sel.endCol : cols - 1;
         if (selEnd >= selStart) {
+          const devSx0 = Math.round(selStart * cellW * dpr);
+          const devSx1 = Math.round((selEnd + 1) * cellW * dpr);
           ctx.fillStyle = selBg;
-          ctx.fillRect(selStart * cellW, y, (selEnd - selStart + 1) * cellW, cellH);
+          ctx.fillRect(devSx0, devY0, devSx1 - devSx0, devH);
         }
       }
+
+      // Clip glyphs & decorations to exact device-pixel row bounds so antialiasing
+      // halos, tall glyphs, or underlines can never bleed into adjacent rows.
+      ctx.beginPath();
+      ctx.rect(0, devY0, canvasW, devH);
+      ctx.clip();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
       // Pass 2: Glyphs & decorations
       let lastFont = '';
@@ -297,23 +324,33 @@ export class CanvasRenderer {
         const spanW = width * cellW;
 
         if (!isSpace && (flags & CELL_FLAG_INVISIBLE) === 0) {
-          const font = this.buildFont(bold, italic);
-          if (font !== lastFont) {
-            ctx.font = font;
-            lastFont = font;
-          }
           ctx.fillStyle = fgCss;
           if (dim) ctx.globalAlpha = 0.55;
 
-          let text: string;
-          if (isGrapheme) {
-            const len = cellsData.getUint16(off + 14, true);
-            text = textDecoder.decode(graphemePool.subarray(codepoint, codepoint + len));
-          } else {
-            text = String.fromCodePoint(codepoint);
+          const renderedCustom =
+            !isGrapheme &&
+            codepoint >= 0x2500 &&
+            codepoint <= 0x259f &&
+            drawCustomGlyph(ctx, codepoint, snap(x), ry0, snap(x + spanW), ry1, dpr);
+
+          if (!renderedCustom) {
+            const font = this.buildFont(bold, italic);
+            if (font !== lastFont) {
+              ctx.font = font;
+              lastFont = font;
+            }
+
+            let text: string;
+            if (isGrapheme) {
+              const len = cellsData.getUint16(off + 14, true);
+              text = textDecoder.decode(graphemePool.subarray(codepoint, codepoint + len));
+            } else {
+              text = String.fromCodePoint(codepoint);
+            }
+
+            ctx.fillText(text, x, y + baseline);
           }
 
-          ctx.fillText(text, x, y + baseline);
           if (dim) ctx.globalAlpha = 1;
         }
 
@@ -323,27 +360,33 @@ export class CanvasRenderer {
             (flags & CELL_FLAG_CUSTOM_UNDERLINE_COLOR) !== 0
               ? rgbHex(cellsBytes[off + 16], cellsBytes[off + 17], cellsBytes[off + 18])
               : fgCss;
-          this.drawUnderline(ctx, underlineStyle, x, y + baseline + 2, spanW, ulCss);
+          const ulY = Math.min(y + cellH - 2, y + baseline + 2);
+          this.drawUnderline(ctx, underlineStyle, x, ulY, spanW, ulCss);
         } else if (
           (flags & CELL_FLAG_HYPERLINK) !== 0 &&
           options.hoveredHyperlinkRow === row
         ) {
-          this.drawUnderline(ctx, 1, x, y + baseline + 2, spanW, fgCss);
+          const ulY = Math.min(y + cellH - 2, y + baseline + 2);
+          this.drawUnderline(ctx, 1, x, ulY, spanW, fgCss);
         }
 
         // Strikethrough
         if ((flags & CELL_FLAG_STRIKETHROUGH) !== 0) {
           ctx.fillStyle = fgCss;
-          const strikeY = Math.round(y + baseline - this.options.fontSize * 0.32);
-          ctx.fillRect(x, strikeY, spanW, 1);
+          const linePx = Math.max(1, Math.round(dpr)) / dpr;
+          const strikeY = snap(y + baseline - this.options.fontSize * 0.32);
+          ctx.fillRect(snap(x), strikeY, snap(x + spanW) - snap(x), linePx);
         }
 
         // Overline
         if ((flags & CELL_FLAG_OVERLINE) !== 0) {
           ctx.fillStyle = fgCss;
-          ctx.fillRect(x, y + 1, spanW, 1);
+          const linePx = Math.max(1, Math.round(dpr)) / dpr;
+          ctx.fillRect(snap(x), snap(ry0 + linePx), snap(x + spanW) - snap(x), linePx);
         }
       }
+
+      ctx.restore();
     }
 
     // Pass 3: Cursor
@@ -363,6 +406,15 @@ export class CanvasRenderer {
       if (shouldShowCursor) {
         const cx = snapshot.cursorX * cellW;
         const cy = snapshot.cursorY * cellH;
+        const off = (snapshot.cursorY * cols + snapshot.cursorX) * RENDER_CELL_STRIDE;
+        const width = Math.max(1, cellsBytes[off + 7]);
+        const devCx0 = Math.round(cx * dpr);
+        const devCx1 = Math.round((cx + width * cellW) * dpr);
+        const devCw = devCx1 - devCx0;
+        const devCy0 = Math.round(cy * dpr);
+        const devCy1 = Math.round((cy + cellH) * dpr);
+        const devCh = devCy1 - devCy0;
+
         const cursorColor = this.options.theme.cursor || DEFAULT_THEME.cursor;
         const cursorAccent =
           this.options.theme.cursorAccent ||
@@ -374,44 +426,71 @@ export class CanvasRenderer {
         else if (shapeCode === 4 || shapeCode === 5) effectiveStyle = 'bar';
         else if (shapeCode === 1) effectiveStyle = 'block';
 
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+
         if (!options.focused) {
-          // Hollow rectangle when unfocused (matches WezTerm & xterm.js)
-          ctx.strokeStyle = cursorColor;
-          ctx.lineWidth = 1;
-          ctx.strokeRect(cx + 0.5, cy + 0.5, cellW - 1, cellH - 1);
+          // Hollow rectangle when unfocused (matches WezTerm & xterm.js), snapped to device pixels
+          const border = Math.max(1, Math.round(dpr));
+          ctx.fillStyle = cursorColor;
+          ctx.fillRect(devCx0, devCy0, devCw, border);
+          ctx.fillRect(devCx0, devCy1 - border, devCw, border);
+          ctx.fillRect(devCx0, devCy0 + border, border, Math.max(0, devCh - border * 2));
+          ctx.fillRect(devCx1 - border, devCy0 + border, border, Math.max(0, devCh - border * 2));
         } else if (effectiveStyle === 'bar') {
           ctx.fillStyle = cursorColor;
-          ctx.fillRect(cx, cy, Math.max(2, Math.round(cellW * 0.15)), cellH);
+          const barW = Math.min(devCw, Math.max(2, Math.round(Math.max(2, cellW * 0.15) * dpr)));
+          ctx.fillRect(devCx0, devCy0, barW, devCh);
         } else if (effectiveStyle === 'underline') {
           ctx.fillStyle = cursorColor;
-          const ulH = Math.max(2, Math.round(cellH * 0.12));
-          ctx.fillRect(cx, cy + cellH - ulH, cellW, ulH);
+          const ulH = Math.min(devCh, Math.max(2, Math.round(Math.max(2, cellH * 0.12) * dpr)));
+          ctx.fillRect(devCx0, devCy1 - ulH, devCw, ulH);
         } else {
-          // Solid block cursor with inverted glyph underneath
-          const off = (snapshot.cursorY * cols + snapshot.cursorX) * RENDER_CELL_STRIDE;
-          const width = Math.max(1, cellsBytes[off + 7]);
+          // Solid block cursor with inverted glyph underneath, snapped to exact device pixels
           ctx.fillStyle = cursorColor;
-          ctx.fillRect(cx, cy, width * cellW, cellH);
+          ctx.fillRect(devCx0, devCy0, devCw, devCh);
 
           const codepoint = cellsData.getUint32(off, true);
           const flags = cellsData.getUint16(off + 12, true);
           const isGrapheme = (flags & CELL_FLAG_GRAPHEME) !== 0;
           if ((isGrapheme || (codepoint !== 0 && codepoint !== 0x20)) && (flags & CELL_FLAG_INVISIBLE) === 0) {
-            const bold = (flags & CELL_FLAG_BOLD) !== 0;
-            const italic = (flags & CELL_FLAG_ITALIC) !== 0;
-            ctx.font = this.buildFont(bold, italic);
+            ctx.beginPath();
+            ctx.rect(devCx0, devCy0, devCw, devCh);
+            ctx.clip();
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
             ctx.fillStyle = cursorAccent;
-            const text = isGrapheme
-              ? textDecoder.decode(
-                  graphemePool.subarray(
-                    codepoint,
-                    codepoint + cellsData.getUint16(off + 14, true),
-                  ),
-                )
-              : String.fromCodePoint(codepoint);
-            ctx.fillText(text, cx, cy + baseline);
+            const renderedCustom =
+              !isGrapheme &&
+              codepoint >= 0x2500 &&
+              codepoint <= 0x259f &&
+              drawCustomGlyph(
+                ctx,
+                codepoint,
+                devCx0 / dpr,
+                devCy0 / dpr,
+                devCx1 / dpr,
+                devCy1 / dpr,
+                dpr,
+              );
+            if (!renderedCustom) {
+              const bold = (flags & CELL_FLAG_BOLD) !== 0;
+              const italic = (flags & CELL_FLAG_ITALIC) !== 0;
+              ctx.font = this.buildFont(bold, italic);
+              const text = isGrapheme
+                ? textDecoder.decode(
+                    graphemePool.subarray(
+                      codepoint,
+                      codepoint + cellsData.getUint16(off + 14, true),
+                    ),
+                  )
+                : String.fromCodePoint(codepoint);
+              ctx.fillText(text, cx, cy + baseline);
+            }
           }
         }
+
+        ctx.restore();
       }
     }
 
