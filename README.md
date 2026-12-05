@@ -108,3 +108,11 @@ Protocol:
 ## Upstream WezTerm Patch
 
 The minimal `cfg(target_arch = "wasm32")` compatibility changes applied to `vendor/wezterm` (disabling Unix/Windows TTY modules in `termwiz`, replacing `std::thread::spawn` in `ThreadedWriter` with a synchronous writer on wasm32, replacing `std::time::Instant::now()` in `LastMouseClick`, and replacing `getrandom`/`std::process::id()` in `wezterm-blob-leases`) are saved in [`patches/wezterm-wasm32.patch`](patches/wezterm-wasm32.patch).
+
+## License
+
+`wezterm-web` is licensed under the [MIT License](LICENSE).
+
+This project compiles and bundles upstream [WezTerm](https://github.com/wezterm/wezterm) Rust crates (`wezterm-term`, `wezterm-surface`, `wezterm-cell`, `wezterm-escape-parser`, `wezterm-bidi`, `termwiz`, and `portable-pty`), which are Copyright (c) 2018-Present Wez Furlong and licensed under the MIT License. See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for details.
+
+*Disclaimer: `wezterm-web` is an independent project and is not affiliated with, endorsed by, or sponsored by WezTerm or Wez Furlong. "WezTerm" is the name of the upstream project by Wez Furlong.*

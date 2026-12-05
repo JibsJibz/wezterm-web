@@ -17,6 +17,7 @@
   "files": [
     "dist",
     "README.md",
+    "THIRD_PARTY_LICENSES.md",
     "patches"
   ],
   "scripts": {
