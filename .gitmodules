@@ -1,3 +1,4 @@
 [submodule "vendor/wezterm"]
 	path = vendor/wezterm
-	url = https://github.com/wezterm/wezterm.git
+	url = https://github.com/jibsjibz/wezterm.git
+	branch = feature/wasm-build
