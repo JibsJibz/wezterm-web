@@ -6,6 +6,8 @@ import { loadLocalWezTermConfig } from './scripts/load-wezterm-config.mjs';
 const ptyPort = process.env.WEZTERM_PTY_PORT || '7681';
 const ptyHost = process.env.WEZTERM_PTY_HOST || '127.0.0.1';
 
+const ALLOWED_FONT_EXTENSIONS = new Set(['.ttf', '.otf', '.woff', '.woff2', '.ttc']);
+
 function fontMimeType(filePath: string): string {
   switch (extname(filePath).toLowerCase()) {
     case '.woff2':
@@ -24,10 +26,27 @@ function weztermLocalConfigPlugin(): Plugin {
     name: 'wezterm-local-config',
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Frame-Options', 'DENY');
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        res.setHeader(
+          'Content-Security-Policy',
+          "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data:; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        );
+
         const url = req.url?.split('?')[0];
         if (!url) return next();
 
         if (url === '/wezterm-config.json') {
+          // Reject cross-site fetches so third-party origins cannot probe local config or read wsToken
+          const fetchSite = req.headers['sec-fetch-site'];
+          if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+            res.statusCode = 403;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({ found: false, error: 'Cross-origin access denied' }));
+            return;
+          }
+
           try {
             const cfg = loadLocalWezTermConfig();
             const fontFaces: Array<{
@@ -79,22 +98,18 @@ function weztermLocalConfigPlugin(): Plugin {
             res.end(
               JSON.stringify({
                 found: cfg.found,
-                configFile: cfg.configFile,
                 colorScheme: cfg.colorScheme,
                 terminalOptions: cfg.terminalOptions,
                 padding: cfg.padding,
                 fontFaces,
+                wsToken: process.env.WEZTERM_PTY_TOKEN || null,
               }),
             );
           } catch (err) {
+            console.error('[wezterm-web] Failed to load local WezTerm config:', err);
             res.statusCode = 500;
             res.setHeader('Content-Type', 'application/json');
-            res.end(
-              JSON.stringify({
-                found: false,
-                error: err instanceof Error ? err.message : String(err),
-              }),
-            );
+            res.end(JSON.stringify({ found: false, error: 'Failed to load local config' }));
           }
           return;
         }
@@ -102,14 +117,18 @@ function weztermLocalConfigPlugin(): Plugin {
         if (url.startsWith('/wezterm-font/')) {
           const variant = url.slice('/wezterm-font/'.length);
           const cfg = loadLocalWezTermConfig();
-          const fontMap: Record<string, string | null | undefined> = {
-            regular: cfg.localFont?.regular,
-            bold: cfg.localFont?.bold,
-            italic: cfg.localFont?.italic,
-            'bold-italic': cfg.localFont?.boldItalic,
-          };
-          const filePath = fontMap[variant];
-          if (!filePath || !existsSync(filePath)) {
+          const fontMap = new Map<string, string | null | undefined>([
+            ['regular', cfg.localFont?.regular],
+            ['bold', cfg.localFont?.bold],
+            ['italic', cfg.localFont?.italic],
+            ['bold-italic', cfg.localFont?.boldItalic],
+          ]);
+          const filePath = fontMap.get(variant);
+          if (
+            !filePath ||
+            !ALLOWED_FONT_EXTENSIONS.has(extname(filePath).toLowerCase()) ||
+            !existsSync(filePath)
+          ) {
             res.statusCode = 404;
             res.end('Font not found');
             return;
@@ -153,7 +172,7 @@ export default defineConfig({
       '/ws': {
         target: `ws://${ptyHost}:${ptyPort}`,
         ws: true,
-        changeOrigin: true,
+        changeOrigin: false,
       },
     },
   },

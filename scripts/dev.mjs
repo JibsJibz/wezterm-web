@@ -1,10 +1,12 @@
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadLocalWezTermConfig } from './load-wezterm-config.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const localCfg = loadLocalWezTermConfig();
+const sessionToken = process.env.WEZTERM_PTY_TOKEN || randomBytes(32).toString('hex');
 
 if (localCfg.found) {
   const details = [
@@ -32,9 +34,19 @@ if (!process.env.WEZTERM_PTY_SHELL && localCfg.defaultProg && localCfg.defaultPr
   ptyArgs.push('--shell', localCfg.defaultProg[0]);
 }
 
+// Pass user shell env variables via WEZTERM_PTY_SHELL_ENV_JSON instead of merging
+// them into cargo's own process environment (prevents PATH/LD_PRELOAD/RUSTFLAGS injection).
 const ptyEnv = {
   ...process.env,
-  ...localCfg.env,
+  WEZTERM_PTY_TOKEN: sessionToken,
+  ...(localCfg.env && Object.keys(localCfg.env).length > 0
+    ? { WEZTERM_PTY_SHELL_ENV_JSON: JSON.stringify(localCfg.env) }
+    : {}),
+};
+
+const viteEnv = {
+  ...process.env,
+  WEZTERM_PTY_TOKEN: sessionToken,
 };
 
 const pty = spawn('cargo', ptyArgs, { cwd: root, env: ptyEnv, stdio: 'inherit' });
@@ -42,7 +54,7 @@ const pty = spawn('cargo', ptyArgs, { cwd: root, env: ptyEnv, stdio: 'inherit' }
 const vite = spawn(
   process.platform === 'win32' ? 'npx.cmd' : 'npx',
   ['vite', '--config', 'vite.demo.config.ts'],
-  { cwd: root, stdio: 'inherit' },
+  { cwd: root, env: viteEnv, stdio: 'inherit' },
 );
 
 const shutdown = (code = 0) => {

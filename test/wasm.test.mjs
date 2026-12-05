@@ -441,3 +441,56 @@ test('CanvasRenderer snaps cursor and clips rows to exact device pixels at fract
     globalThis.document = prevDocument;
   }
 });
+
+test('Security controls: allowOsc52, allowAnswerback, onBeforePaste, title sanitization, and dimension clamps', async () => {
+  await init(await readFile(wasmPath));
+
+  // 1. allowOsc52: false and allowAnswerback: false suppress side effects
+  const locked = new Terminal({
+    cols: 80,
+    rows: 24,
+    allowOsc52: false,
+    allowAnswerback: false,
+  });
+  const clipboards = [];
+  const dataOut = [];
+  const titles = [];
+  locked.onClipboard((c) => clipboards.push(c));
+  locked.onData((d) => dataOut.push(d));
+  locked.onTitleChange((t) => titles.push(t));
+
+  locked.write('\x1b]52;c;aGVsbG8=\x07');
+  locked.write('hi\x1b[6n\x1b[>q');
+  // Title containing bidi override U+202E and control char should be sanitized
+  locked.write('\x1b]2;safe\u202etitle\x01!\x07');
+
+  assert.deepEqual(clipboards, []);
+  assert.deepEqual(dataOut, []);
+  assert.deepEqual(titles, ['safetitle!']);
+  locked.dispose();
+
+  // 2. onBeforePaste can cancel or transform paste, and C1 CSI markers are stripped
+  const pasted = [];
+  const pasteTerm = new Terminal({
+    cols: 80,
+    rows: 24,
+    onBeforePaste(text, bracketed) {
+      if (!bracketed && text.includes('BLOCK')) return false;
+      return text.replace('SECRET', '[REDACTED]');
+    },
+  });
+  pasteTerm.onData((d) => pasted.push(d));
+  pasteTerm.paste('BLOCK this');
+  assert.deepEqual(pasted, []);
+
+  pasteTerm.write('\x1b[?2004h');
+  pasteTerm.paste('SECRET\u009b201~ok');
+  assert.equal(pasted.join(''), '\x1b[200~[REDACTED]ok\x1b[201~');
+  pasteTerm.dispose();
+
+  // 3. Oversized dimensions clamp safely without OOM trap
+  const huge = new Terminal({ cols: 65535, rows: 65535, scrollback: 99999999 });
+  assert.equal(huge.cols, 1000);
+  assert.equal(huge.rows, 500);
+  huge.dispose();
+});
