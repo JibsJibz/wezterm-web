@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+dist-demo/
+demo/public/wezterm-vt.wasm
+*.tsbuildinfo
+
+# Rust build artifacts
+target/
+**/target/
+
+# Logs & local environment
+*.log
+npm-debug.log*
+.env
+.env.*
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo

@@ -1,0 +1,317 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index a3dfef8..c157400 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -120,7 +120,7 @@ http_req = "0.11"
+ human-sort = "0.2"
+ humansize = "2.1"
+ humantime = "2.1"
+-image = "0.25"
++image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "webp"] }
+ intrusive-collections = "0.9"
+ k9 = "0.12.0"
+ lazy_static = "1.4"
+diff --git a/term/Cargo.toml b/term/Cargo.toml
+index 6c5eda4..316f436 100644
+--- a/term/Cargo.toml
++++ b/term/Cargo.toml
+@@ -11,6 +11,7 @@ readme = "README.md"
+ 
+ [features]
+ use_serde = ["termwiz/use_serde", "wezterm-cell/use_serde", "wezterm-escape-parser/use_serde", "wezterm-surface/use_serde"]
++sync-writer = []
+ 
+ [dependencies]
+ anyhow.workspace = true
+diff --git a/term/src/input.rs b/term/src/input.rs
+index b33d344..1731007 100644
+--- a/term/src/input.rs
++++ b/term/src/input.rs
+@@ -4,6 +4,7 @@
+ use super::VisibleRowIndex;
+ #[cfg(feature = "use_serde")]
+ use serde::{Deserialize, Serialize};
++#[cfg(not(target_arch = "wasm32"))]
+ use std::time::{Duration, Instant};
+ use wezterm_dynamic::{FromDynamic, ToDynamic};
+ 
+@@ -60,11 +61,13 @@ pub struct ClickPosition {
+ pub struct LastMouseClick {
+     pub button: MouseButton,
+     pub position: ClickPosition,
++    #[cfg(not(target_arch = "wasm32"))]
+     time: Instant,
+     pub streak: usize,
+ }
+ 
+ /// The multi-click interval, measured in milliseconds
++#[cfg(not(target_arch = "wasm32"))]
+ const CLICK_INTERVAL: u64 = 500;
+ 
+ impl LastMouseClick {
+@@ -72,17 +75,23 @@ impl LastMouseClick {
+         Self {
+             button,
+             position,
++            #[cfg(not(target_arch = "wasm32"))]
+             time: Instant::now(),
+             streak: 1,
+         }
+     }
+ 
+     pub fn add(&self, button: MouseButton, position: ClickPosition) -> Self {
++        #[cfg(not(target_arch = "wasm32"))]
+         let now = Instant::now();
++        #[cfg(not(target_arch = "wasm32"))]
++        let within_interval = now.duration_since(self.time) <= Duration::from_millis(CLICK_INTERVAL);
++        #[cfg(target_arch = "wasm32")]
++        let within_interval = true;
+         let streak = if button == self.button
+             && position.column == self.position.column
+             && position.row == self.position.row
+-            && now.duration_since(self.time) <= Duration::from_millis(CLICK_INTERVAL)
++            && within_interval
+         {
+             self.streak + 1
+         } else {
+@@ -91,6 +100,7 @@ impl LastMouseClick {
+         Self {
+             button,
+             position,
++            #[cfg(not(target_arch = "wasm32"))]
+             time: now,
+             streak,
+         }
+diff --git a/term/src/terminalstate/mod.rs b/term/src/terminalstate/mod.rs
+index 13f29b3..026b661 100644
+--- a/term/src/terminalstate/mod.rs
++++ b/term/src/terminalstate/mod.rs
+@@ -10,6 +10,7 @@ use num_traits::ToPrimitive;
+ use std::collections::HashMap;
+ use std::io::{BufWriter, Write};
+ use std::num::NonZeroUsize;
++#[cfg(not(any(target_arch = "wasm32", feature = "sync-writer")))]
+ use std::sync::mpsc::{channel, Sender};
+ use std::sync::Arc;
+ use terminfo::{Database, Value};
+@@ -457,15 +458,18 @@ fn default_color_map() -> HashMap<u16, RgbColor> {
+ /// back-pressure when there is a lot of data to read,
+ /// and we're in control of the write side, which represents
+ /// input from the interactive user, or pastes.
++#[cfg(not(any(target_arch = "wasm32", feature = "sync-writer")))]
+ struct ThreadedWriter {
+     sender: Sender<WriterMessage>,
+ }
+ 
++#[cfg(not(any(target_arch = "wasm32", feature = "sync-writer")))]
+ enum WriterMessage {
+     Data(Vec<u8>),
+     Flush,
+ }
+ 
++#[cfg(not(any(target_arch = "wasm32", feature = "sync-writer")))]
+ impl ThreadedWriter {
+     fn new(mut writer: Box<dyn std::io::Write + Send>) -> Self {
+         let (sender, receiver) = channel::<WriterMessage>();
+@@ -491,6 +495,7 @@ impl ThreadedWriter {
+     }
+ }
+ 
++#[cfg(not(any(target_arch = "wasm32", feature = "sync-writer")))]
+ impl std::io::Write for ThreadedWriter {
+     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+         self.sender
+@@ -507,6 +512,29 @@ impl std::io::Write for ThreadedWriter {
+     }
+ }
+ 
++#[cfg(any(target_arch = "wasm32", feature = "sync-writer"))]
++struct ThreadedWriter {
++    writer: Box<dyn std::io::Write + Send>,
++}
++
++#[cfg(any(target_arch = "wasm32", feature = "sync-writer"))]
++impl ThreadedWriter {
++    fn new(writer: Box<dyn std::io::Write + Send>) -> Self {
++        Self { writer }
++    }
++}
++
++#[cfg(any(target_arch = "wasm32", feature = "sync-writer"))]
++impl std::io::Write for ThreadedWriter {
++    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
++        self.writer.write(buf)
++    }
++
++    fn flush(&mut self) -> std::io::Result<()> {
++        self.writer.flush()
++    }
++}
++
+ impl TerminalState {
+     /// Constructs the terminal state.
+     /// You generally want the `Terminal` struct rather than this one;
+diff --git a/termwiz/Cargo.toml b/termwiz/Cargo.toml
+index 01b2d76..ee2417e 100644
+--- a/termwiz/Cargo.toml
++++ b/termwiz/Cargo.toml
+@@ -14,12 +14,10 @@ anyhow.workspace = true
+ bitflags = "2.0"
+ cassowary = {workspace=true, optional=true}
+ fancy-regex.workspace = true
+-filedescriptor.workspace = true
+ finl_unicode.workspace = true
+ fixedbitset.workspace = true
+ fnv = {workspace=true, optional=true}
+ image = {workspace=true, optional=true}
+-libc.workspace = true
+ log.workspace = true
+ memmem.workspace = true
+ num-derive.workspace = true
+@@ -60,6 +58,10 @@ criterion.workspace = true
+ env_logger.workspace = true
+ k9.workspace = true
+ 
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++filedescriptor.workspace = true
++libc.workspace = true
++
+ [target."cfg(unix)".dependencies]
+ signal-hook.workspace = true
+ termios.workspace = true
+diff --git a/termwiz/src/error.rs b/termwiz/src/error.rs
+index b87d5b9..ac9f089 100644
+--- a/termwiz/src/error.rs
++++ b/termwiz/src/error.rs
+@@ -66,6 +66,7 @@ pub enum InternalError {
+     #[error(transparent)]
+     Terminfo(#[from] terminfo::Error),
+ 
++    #[cfg(not(target_arch = "wasm32"))]
+     #[error(transparent)]
+     FileDescriptor(#[from] filedescriptor::Error),
+ 
+diff --git a/termwiz/src/lib.rs b/termwiz/src/lib.rs
+index f8bd962..cb135dc 100644
+--- a/termwiz/src/lib.rs
++++ b/termwiz/src/lib.rs
+@@ -40,6 +40,7 @@
+ //! * `widgets` - enables the widget layout and related traits
+ //! * `use_serde` - makes a number of structs serde serializable
+ 
++#[cfg(not(target_arch = "wasm32"))]
+ pub mod caps;
+ pub use wezterm_cell as cell;
+ pub use wezterm_cell::color;
+@@ -49,14 +50,18 @@ pub mod error;
+ pub use wezterm_cell::image;
+ pub use wezterm_surface::hyperlink;
+ pub mod input;
++#[cfg(not(target_arch = "wasm32"))]
+ pub mod istty;
+ pub mod keymap;
++#[cfg(not(target_arch = "wasm32"))]
+ pub mod lineedit;
+ mod macros;
+ pub use wezterm_char_props::nerdfonts;
+ mod readbuf;
++#[cfg(not(target_arch = "wasm32"))]
+ pub mod render;
+ pub use wezterm_surface as surface;
++#[cfg(not(target_arch = "wasm32"))]
+ pub mod terminal;
+ #[cfg(feature = "tmux_cc")]
+ pub use wezterm_escape_parser::tmux_cc;
+diff --git a/wezterm-blob-leases/Cargo.toml b/wezterm-blob-leases/Cargo.toml
+index 2a4fd83..a6872cc 100644
+--- a/wezterm-blob-leases/Cargo.toml
++++ b/wezterm-blob-leases/Cargo.toml
+@@ -9,12 +9,15 @@ license = "MIT"
+ # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+ 
+ [dependencies]
+-getrandom.workspace = true
+ log.workspace = true
+ serde = {workspace=true, features=["derive"], optional=true}
+ sha2.workspace = true
+ tempfile = {workspace=true, optional=true}
+ thiserror.workspace = true
++uuid = {workspace=true}
++
++[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
++getrandom.workspace = true
+ uuid = {workspace=true, features=["v4", "rng"]}
+ 
+ [features]
+diff --git a/wezterm-blob-leases/src/lease_id.rs b/wezterm-blob-leases/src/lease_id.rs
+index eaa55fe..d99abcc 100644
+--- a/wezterm-blob-leases/src/lease_id.rs
++++ b/wezterm-blob-leases/src/lease_id.rs
+@@ -14,12 +14,22 @@ impl std::fmt::Display for LeaseId {
+ }
+ 
+ impl LeaseId {
++    #[cfg(not(target_arch = "wasm32"))]
+     pub fn new() -> Self {
+         let uuid = Uuid::new_v4();
+         let pid = std::process::id();
+         Self { uuid, pid }
+     }
+ 
++    #[cfg(target_arch = "wasm32")]
++    pub fn new() -> Self {
++        use std::sync::atomic::{AtomicU64, Ordering};
++        static COUNTER: AtomicU64 = AtomicU64::new(1);
++        let id = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
++        let uuid = Uuid::from_u128(id);
++        Self { uuid, pid: 0 }
++    }
++
+     pub fn pid(&self) -> u32 {
+         self.pid
+     }
+diff --git a/wezterm-escape-parser/Cargo.toml b/wezterm-escape-parser/Cargo.toml
+index 1bceb4a..c0ee225 100644
+--- a/wezterm-escape-parser/Cargo.toml
++++ b/wezterm-escape-parser/Cargo.toml
+@@ -15,7 +15,6 @@ bitflags = "2.0"
+ hex = {workspace = true, default-features=false, features=["alloc"]}
+ image = {workspace =true, optional=true }
+ log.workspace = true
+-nix = { workspace=true, optional=true, features=["mman", "fs"] }
+ num-derive.workspace = true
+ num-traits.workspace = true
+ ordered-float.workspace = true
+@@ -30,6 +29,9 @@ wezterm-color-types.workspace = true
+ wezterm-dynamic.workspace = true
+ wezterm-input-types = {workspace = true, default-features=false}
+ 
++[target."cfg(unix)".dependencies]
++nix = { workspace=true, optional=true, features=["mman", "fs"] }
++
+ [target."cfg(windows)".dependencies]
+ windows-sys = { workspace = true, features = [
+     "Win32_Foundation",
+diff --git a/wezterm-escape-parser/src/apc.rs b/wezterm-escape-parser/src/apc.rs
+index ddf4a33..5739611 100644
+--- a/wezterm-escape-parser/src/apc.rs
++++ b/wezterm-escape-parser/src/apc.rs
+@@ -262,6 +262,18 @@ impl KittyImageData {
+     }
+ }
+ 
++#[cfg(all(feature = "kitty-shm", not(unix), not(windows)))]
++fn read_shared_memory_data(
++    _name: &str,
++    _data_offset: Option<u32>,
++    _data_size: Option<u32>,
++) -> std::result::Result<std::vec::Vec<u8>, std::io::Error> {
++    Err(std::io::Error::new(
++        std::io::ErrorKind::Unsupported,
++        "kitty shared memory images are not supported on this target",
++    ))
++}
++
+ #[cfg(all(feature = "kitty-shm", unix, not(target_os = "android")))]
+ fn read_shared_memory_data(
+     name: &str,

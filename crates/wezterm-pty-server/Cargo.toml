@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "wezterm-pty-server"
+version = "0.1.0"
+edition = "2021"
+description = "Local WebSocket PTY server powered by WezTerm's portable-pty"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0"
+futures-util = "0.3"
+portable-pty = { path = "../../vendor/wezterm/pty" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }
+tokio-tungstenite = "0.26"

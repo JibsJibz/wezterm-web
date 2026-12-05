@@ -1,0 +1,49 @@
+{
+  "name": "wezterm-web",
+  "version": "0.1.0",
+  "description": "WezTerm's native Rust terminal emulator core (wezterm-term) compiled to WebAssembly with an xterm.js-compatible API and 60fps Canvas renderer.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/wezterm-web.js",
+  "module": "./dist/wezterm-web.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/wezterm-web.js"
+    },
+    "./wezterm-vt.wasm": "./dist/wezterm-vt.wasm"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "patches"
+  ],
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "build:pty": "cargo build --manifest-path crates/wezterm-pty-server/Cargo.toml --release",
+    "build:lib": "vite build && tsc --emitDeclarationOnly",
+    "build:demo": "vite build --config vite.demo.config.ts",
+    "build": "npm run build:wasm && npm run build:lib && npm run build:demo && npm run build:pty",
+    "pty": "cargo run --manifest-path crates/wezterm-pty-server/Cargo.toml --release --",
+    "dev": "node scripts/dev.mjs",
+    "typecheck": "tsc --noEmit",
+    "test:rust": "cargo test --manifest-path crates/wezterm-wasm/Cargo.toml && cargo test --manifest-path crates/wezterm-pty-server/Cargo.toml",
+    "test:ts": "node --test test/wasm.test.mjs",
+    "test": "npm run test:rust && npm run build:wasm && npm run build:lib && npm run test:ts"
+  },
+  "keywords": [
+    "wezterm",
+    "terminal",
+    "wasm",
+    "webassembly",
+    "xterm",
+    "vt100",
+    "ansi",
+    "emulator"
+  ],
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0"
+  }
+}

@@ -1,0 +1,26 @@
+[workspace]
+
+[package]
+name = "wezterm-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "WebAssembly bindings for WezTerm's virtual terminal emulator core (wezterm-term)"
+license = "MIT"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1.0"
+wezterm-term = { path = "../../vendor/wezterm/term", features = ["sync-writer"] }
+wezterm-surface = { path = "../../vendor/wezterm/wezterm-surface", features = ["std", "appdata", "use_image"] }
+wezterm-cell = { path = "../../vendor/wezterm/wezterm-cell", features = ["std", "use_image"] }
+wezterm-escape-parser = { path = "../../vendor/wezterm/wezterm-escape-parser", features = ["std", "use_image"] }
+termwiz = { path = "../../vendor/wezterm/termwiz", features = ["use_image"] }
