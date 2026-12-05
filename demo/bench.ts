@@ -299,7 +299,7 @@ async function main() {
 
   function renderSceneMeta(scene: BenchScene): void {
     sceneDescEl.textContent = scene.description;
-    sceneChecklistEl.innerHTML = '';
+    sceneChecklistEl.replaceChildren();
     for (const tip of scene.whatToCheck) {
       const li = document.createElement('li');
       li.textContent = tip;
@@ -370,7 +370,7 @@ async function main() {
   }
 
   function renderCheckResults(results: VisualCheckResult[]): void {
-    checkListEl.innerHTML = '';
+    checkListEl.replaceChildren();
     const passedCount = results.filter((r) => r.passed).length;
     const allPass = results.length > 0 && passedCount === results.length;
 
@@ -380,13 +380,25 @@ async function main() {
     for (const r of results) {
       const item = document.createElement('div');
       item.className = `check-item ${r.passed ? 'pass' : 'fail'}`;
-      item.innerHTML = `
-        <div class="check-row">
-          <span class="check-name">${r.name}</span>
-          <span class="check-status ${r.passed ? 'pass' : 'fail'}">${r.passed ? 'PASS' : 'FAIL'} (${r.durationMs.toFixed(0)}ms)</span>
-        </div>
-        <div class="check-detail">${r.detail}</div>
-      `;
+
+      const row = document.createElement('div');
+      row.className = 'check-row';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'check-name';
+      nameEl.textContent = r.name;
+
+      const statusEl = document.createElement('span');
+      statusEl.className = `check-status ${r.passed ? 'pass' : 'fail'}`;
+      statusEl.textContent = `${r.passed ? 'PASS' : 'FAIL'} (${r.durationMs.toFixed(0)}ms)`;
+
+      row.append(nameEl, statusEl);
+
+      const detailEl = document.createElement('div');
+      detailEl.className = 'check-detail';
+      detailEl.textContent = r.detail;
+
+      item.append(row, detailEl);
       checkListEl.appendChild(item);
     }
   }
@@ -395,36 +407,39 @@ async function main() {
     if (results.length === 0) return;
     btnCopyJson.disabled = false;
 
-    const rowsHtml = results
-      .map(
-        (r) => `
-      <tr>
-        <td>${r.sceneName}</td>
-        <td>${r.avgFps.toFixed(1)}</td>
-        <td>${r.onePercentLowFps.toFixed(1)}</td>
-        <td>${r.p50Ms.toFixed(1)} / ${r.p95Ms.toFixed(1)}</td>
-        <td>${r.avgWriteMs.toFixed(2)}</td>
-        <td>${r.throughputMBs.toFixed(2)}</td>
-      </tr>
-    `,
-      )
-      .join('');
+    const table = document.createElement('table');
+    table.className = 'results-table';
 
-    resultsContainerEl.innerHTML = `
-      <table class="results-table">
-        <thead>
-          <tr>
-            <th>Scene</th>
-            <th>FPS</th>
-            <th>1% Low</th>
-            <th>p50/p95 ms</th>
-            <th>Write</th>
-            <th>MB/s</th>
-          </tr>
-        </thead>
-        <tbody>${rowsHtml}</tbody>
-      </table>
-    `;
+    const thead = document.createElement('thead');
+    const headRow = document.createElement('tr');
+    for (const col of ['Scene', 'FPS', '1% Low', 'p50/p95 ms', 'Write', 'MB/s']) {
+      const th = document.createElement('th');
+      th.textContent = col;
+      headRow.appendChild(th);
+    }
+    thead.appendChild(headRow);
+
+    const tbody = document.createElement('tbody');
+    for (const r of results) {
+      const tr = document.createElement('tr');
+      const cells = [
+        r.sceneName,
+        r.avgFps.toFixed(1),
+        r.onePercentLowFps.toFixed(1),
+        `${r.p50Ms.toFixed(1)} / ${r.p95Ms.toFixed(1)}`,
+        r.avgWriteMs.toFixed(2),
+        r.throughputMBs.toFixed(2),
+      ];
+      for (const text of cells) {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+
+    table.append(thead, tbody);
+    resultsContainerEl.replaceChildren(table);
   }
 
   function setBusy(nextBusy: boolean, statusText = ''): void {
@@ -445,7 +460,7 @@ async function main() {
     setBusy(true, 'Running pixel-level visual artifact checks...');
     checksSummaryEl.textContent = 'Running...';
     checksSummaryEl.className = 'pill idle';
-    checkListEl.innerHTML = '';
+    checkListEl.replaceChildren();
 
     const collected: VisualCheckResult[] = [];
     const results = await runVisualArtifactChecks(term, (res) => {

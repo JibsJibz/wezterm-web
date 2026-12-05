@@ -225,6 +225,9 @@ export function parseCssColor(color: string | undefined): [number, number, numbe
   return null;
 }
 
+const MAX_SCRATCH_BYTES = 16 * 1024 * 1024; // 16 MiB upper bound per FFI transfer
+const SHRINK_SCRATCH_THRESHOLD = 256 * 1024; // Reclaim scratch buffers > 256 KiB after use
+
 /**
  * Instantiated WezTerm WebAssembly module.
  */
@@ -298,16 +301,47 @@ export class WezTermWasm {
   }
 
   public ensureScratch(size: number): number {
+    if (!Number.isFinite(size) || size <= 0 || size > MAX_SCRATCH_BYTES) {
+      throw new RangeError(`Invalid WASM scratch allocation size: ${size}`);
+    }
     if (size <= this.scratchSize && this.scratchPtr !== 0) {
       return this.scratchPtr;
     }
     if (this.scratchPtr !== 0) {
-      this.exports.wezterm_free(this.scratchPtr, this.scratchSize);
+      const oldPtr = this.scratchPtr;
+      const oldSize = this.scratchSize;
+      this.scratchPtr = 0;
+      this.scratchSize = 0;
+      this.exports.wezterm_free(oldPtr, oldSize);
     }
-    const allocSize = Math.max(4096, size);
-    this.scratchPtr = this.exports.wezterm_alloc(allocSize);
+    const allocSize = Math.max(4096, Math.ceil(size));
+    const ptr = this.exports.wezterm_alloc(allocSize);
+    if (ptr === 0) {
+      throw new Error(`WASM out of memory allocating ${allocSize} byte scratch buffer`);
+    }
+    this.scratchPtr = ptr;
     this.scratchSize = allocSize;
     return this.scratchPtr;
+  }
+
+  public releaseLargeScratch(): void {
+    if (this.scratchPtr !== 0 && this.scratchSize > SHRINK_SCRATCH_THRESHOLD) {
+      const oldPtr = this.scratchPtr;
+      const oldSize = this.scratchSize;
+      this.scratchPtr = 0;
+      this.scratchSize = 0;
+      this.exports.wezterm_free(oldPtr, oldSize);
+    }
+  }
+
+  public dispose(): void {
+    if (this.scratchPtr !== 0) {
+      const oldPtr = this.scratchPtr;
+      const oldSize = this.scratchSize;
+      this.scratchPtr = 0;
+      this.scratchSize = 0;
+      this.exports.wezterm_free(oldPtr, oldSize);
+    }
   }
 
   public createTerminal(cols = 80, rows = 24, scrollback = 3500): WezTermHandle {
@@ -348,9 +382,14 @@ export class WezTermHandle {
     if (bytes.length === 0) return;
 
     const ex = this.wasm.exports;
-    const bufPtr = this.wasm.ensureScratch(bytes.length);
-    new Uint8Array(ex.memory.buffer, bufPtr, bytes.length).set(bytes);
-    ex.wezterm_write(ptr, bufPtr, bytes.length);
+    // Chunk writes above MAX_SCRATCH_BYTES so large streams never blow up linear memory
+    for (let offset = 0; offset < bytes.length; offset += MAX_SCRATCH_BYTES) {
+      const chunk = bytes.subarray(offset, Math.min(bytes.length, offset + MAX_SCRATCH_BYTES));
+      const bufPtr = this.wasm.ensureScratch(chunk.length);
+      new Uint8Array(ex.memory.buffer, bufPtr, chunk.length).set(chunk);
+      ex.wezterm_write(ptr, bufPtr, chunk.length);
+    }
+    this.wasm.releaseLargeScratch();
   }
 
   public resize(cols: number, rows: number, pixelWidth = 0, pixelHeight = 0): void {
@@ -402,11 +441,18 @@ export class WezTermHandle {
     const ptr = this.assertAlive();
     const bytes = textEncoder.encode(text);
     const ex = this.wasm.exports;
+    if (bytes.length > MAX_SCRATCH_BYTES) {
+      throw new RangeError(`Paste payload exceeds ${MAX_SCRATCH_BYTES} bytes`);
+    }
     const bufPtr = this.wasm.ensureScratch(Math.max(1, bytes.length));
     if (bytes.length > 0) {
       new Uint8Array(ex.memory.buffer, bufPtr, bytes.length).set(bytes);
     }
-    return ex.wezterm_send_paste(ptr, bufPtr, bytes.length) !== 0;
+    try {
+      return ex.wezterm_send_paste(ptr, bufPtr, bytes.length) !== 0;
+    } finally {
+      this.wasm.releaseLargeScratch();
+    }
   }
 
   public focusChanged(focused: boolean): void {

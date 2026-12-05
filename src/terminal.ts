@@ -31,6 +31,7 @@ import {
 import {
   getDefaultWasm,
   MODE_ALT_SCREEN,
+  MODE_BRACKETED_PASTE,
   RENDER_CLEAN,
   WezTermHandle,
   WezTermWasm,
@@ -39,6 +40,32 @@ import {
 const DEFAULT_FONT_FAMILY =
   "'JetBrains Mono', 'Fira Code', 'Cascadia Code', Menlo, Monaco, Consolas, monospace";
 
+// Strip ASCII/C1 control characters and Unicode bidi override/isolate controls
+const UNSAFE_DISPLAY_CHARS_RE =
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+
+function sanitizeDisplayText(text: string, maxLen = 512): string {
+  const cleaned = text.replace(UNSAFE_DISPLAY_CHARS_RE, '');
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+function parseSafeHyperlink(uri: string | null): string | null {
+  if (!uri) return null;
+  try {
+    const parsed = new URL(uri);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    // Reject embedded credentials (e.g. https://trusted.com@evil.com) to prevent URL spoofing
+    if (parsed.username !== '' || parsed.password !== '') {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
 export class Terminal implements ITerminalLike, IDisposable {
   private readonly handle: WezTermHandle;
   private renderer?: CanvasRenderer;
@@ -46,7 +73,13 @@ export class Terminal implements ITerminalLike, IDisposable {
   private readonly addons: ITerminalAddon[] = [];
   private readonly domCleanups: Array<() => void> = [];
 
-  private _options: Required<Omit<ITerminalOptions, 'wasm'>> & { theme: Required<ITheme> };
+  private _options: Required<
+    Omit<ITerminalOptions, 'wasm' | 'onLinkClick' | 'onBeforePaste'>
+  > & {
+    theme: Required<ITheme>;
+    onLinkClick?: ITerminalOptions['onLinkClick'];
+    onBeforePaste?: ITerminalOptions['onBeforePaste'];
+  };
   private _element?: HTMLElement;
   private _textarea?: HTMLTextAreaElement;
   private _focused = false;
@@ -117,6 +150,10 @@ export class Terminal implements ITerminalLike, IDisposable {
       disableStdin: options.disableStdin ?? false,
       allowTransparency: options.allowTransparency ?? false,
       scrollSensitivity: options.scrollSensitivity ?? 1,
+      allowOsc52: options.allowOsc52 ?? true,
+      allowAnswerback: options.allowAnswerback ?? true,
+      onLinkClick: options.onLinkClick,
+      onBeforePaste: options.onBeforePaste,
     };
 
     this.handle = wasm.createTerminal(
@@ -280,8 +317,7 @@ export class Terminal implements ITerminalLike, IDisposable {
 
     container.appendChild(renderer.canvas);
     container.appendChild(textarea);
-    parent.innerHTML = '';
-    parent.appendChild(container);
+    parent.replaceChildren(container);
 
     this._element = container;
     this._textarea = textarea;
@@ -377,7 +413,18 @@ export class Terminal implements ITerminalLike, IDisposable {
 
   public paste(data: string): void {
     if (this._disposed || this._options.disableStdin) return;
-    this.handle.sendPaste(data);
+    let payload = data;
+    if (this._options.onBeforePaste) {
+      const isBracketed = (this.handle.modes & MODE_BRACKETED_PASTE) !== 0;
+      const decision = this._options.onBeforePaste(payload, isBracketed);
+      if (decision === false || decision === null) {
+        return;
+      }
+      if (typeof decision === 'string') {
+        payload = decision;
+      }
+    }
+    this.handle.sendPaste(payload);
     this.flushOutputToData();
   }
 
@@ -526,11 +573,16 @@ export class Terminal implements ITerminalLike, IDisposable {
 
   private flushTerminalSideEffects(): void {
     // 1. Answerback responses (DSR, DA1/2, XTVERSION, OSC 10/11 queries, etc.)
-    this.flushOutputToData();
+    if (this._options.allowAnswerback) {
+      this.flushOutputToData();
+    } else {
+      // Drain and discard generated responses in read-only / no-answerback mode
+      this.handle.drainOutput();
+    }
 
     // 2. Title changes (OSC 0 / 1 / 2)
     if (this.handle.takeTitleChanged()) {
-      this._onTitleChange.fire(this.handle.getTitle());
+      this._onTitleChange.fire(sanitizeDisplayText(this.handle.getTitle()));
     }
 
     // 3. Bell (BEL 0x07)
@@ -541,7 +593,7 @@ export class Terminal implements ITerminalLike, IDisposable {
 
     // 4. OSC 52 clipboard writes
     const clip = this.handle.takeClipboard();
-    if (clip !== null) {
+    if (clip !== null && this._options.allowOsc52) {
       this._onClipboard.fire(clip);
     }
   }
@@ -738,14 +790,18 @@ export class Terminal implements ITerminalLike, IDisposable {
     }) as EventListener);
 
     // Fallback for mobile virtual keyboards that emit 'input' without useful keydown
-    on(textarea, 'input', () => {
+    on(textarea, 'input', ((ev: Event) => {
       if (this._isComposing || this._options.disableStdin) return;
       const val = textarea.value;
       textarea.value = '';
-      if (val) {
+      if (!val) return;
+      const inputType = (ev as InputEvent).inputType;
+      if (inputType === 'insertFromPaste' || val.includes('\n') || val.includes('\r')) {
+        this.paste(val);
+      } else {
         this._onData.fire(val);
       }
-    });
+    }) as EventListener);
 
     // Clipboard Paste
     on(textarea, 'paste', ((ev: ClipboardEvent) => {
@@ -764,10 +820,15 @@ export class Terminal implements ITerminalLike, IDisposable {
 
       // Ctrl/Cmd-click on OSC 8 hyperlink
       if (ev.button === 0 && (ev.ctrlKey || ev.metaKey)) {
-        const uri = this.handle.getHyperlinkAt(col, row, this._viewportOffset);
-        if (uri && /^https?:\/\//i.test(uri)) {
+        const rawUri = this.handle.getHyperlinkAt(col, row, this._viewportOffset);
+        const safeUri = parseSafeHyperlink(rawUri);
+        if (safeUri) {
           ev.preventDefault();
-          window.open(uri, '_blank', 'noopener,noreferrer');
+          if (this._options.onLinkClick) {
+            this._options.onLinkClick(safeUri, ev);
+          } else {
+            window.open(safeUri, '_blank', 'noopener,noreferrer');
+          }
           return;
         }
       }
@@ -848,14 +909,18 @@ export class Terminal implements ITerminalLike, IDisposable {
         return;
       }
 
-      // Check OSC 8 hyperlink hover
-      const uri = this.handle.getHyperlinkAt(col, row, this._viewportOffset);
+      // Check OSC 8 hyperlink hover (only show link UI for safe http/https URLs)
+      const uri = parseSafeHyperlink(
+        this.handle.getHyperlinkAt(col, row, this._viewportOffset),
+      );
       if (uri !== this._hoveredLink || row !== this._hoveredLinkRow) {
         this._hoveredLink = uri;
         this._hoveredLinkRow = uri ? row : -1;
         this._hoveredLinkCol = uri ? col : -1;
         canvas.style.cursor = uri ? 'pointer' : 'text';
-        canvas.title = uri ? `${uri} (Ctrl/Cmd+Click to open)` : '';
+        canvas.title = uri
+          ? `${sanitizeDisplayText(uri, 256)} (Ctrl/Cmd+Click to open)`
+          : '';
         this.scheduleRender(true);
       }
     }) as EventListener);

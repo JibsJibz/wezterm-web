@@ -87,6 +87,17 @@ export interface ITerminalOptions {
   allowTransparency?: boolean;
   /** Scroll sensitivity multiplier for wheel scrolling (default: 1). */
   scrollSensitivity?: number;
+  /** Allow OSC 52 clipboard write events to fire `onClipboard` (default: true). */
+  allowOsc52?: boolean;
+  /** Allow automatic terminal query responses (DSR/DA/XTVERSION/OSC 10-11) to emit on `onData` (default: true). Set false for read-only log viewers. */
+  allowAnswerback?: boolean;
+  /** Optional custom handler invoked when a user Ctrl/Cmd-clicks a validated OSC 8 hyperlink. */
+  onLinkClick?: (uri: string, event: MouseEvent) => void;
+  /** Optional hook to inspect, transform, or cancel paste payloads before sending to the PTY. Return `false` or `null` to cancel. */
+  onBeforePaste?: (
+    text: string,
+    bracketedPasteActive: boolean,
+  ) => string | false | null | undefined;
   /** Optional custom pre-loaded WezTermWasm instance. */
   wasm?: unknown;
 }

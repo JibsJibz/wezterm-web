@@ -4,12 +4,15 @@ const encoder = new TextEncoder();
 
 interface LocalConfigResponse {
   found: boolean;
-  configFile?: string;
   colorScheme?: string | null;
   terminalOptions?: ITerminalOptions;
   padding?: { top: number; right: number; bottom: number; left: number };
   fontFaces?: Array<{ family: string; url: string; weight: string; style: string }>;
+  wsToken?: string | null;
 }
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+const SAFE_FONT_URL_RE = /^\/wezterm-font\/[a-z-]+$/;
 
 async function fetchLocalWezTermConfig(): Promise<LocalConfigResponse | null> {
   try {
@@ -27,8 +30,9 @@ async function loadConfiguredFonts(
   if (!faces || faces.length === 0 || typeof FontFace === 'undefined') return;
   await Promise.all(
     faces.map(async (f) => {
+      if (!SAFE_FONT_URL_RE.test(f.url)) return;
       try {
-        const face = new FontFace(f.family, `url(${f.url})`, {
+        const face = new FontFace(f.family, `url("${f.url}")`, {
           weight: f.weight,
           style: f.style,
         });
@@ -43,13 +47,30 @@ async function loadConfiguredFonts(
 }
 
 function buildWsUrl(cols: number, rows: number): string {
+  const defaultBase = `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
   const params = new URLSearchParams(window.location.search);
   const custom = params.get('ws');
-  const base =
-    custom ||
-    `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws`;
-  const sep = base.includes('?') ? '&' : '?';
-  return `${base}${sep}cols=${cols}&rows=${rows}`;
+
+  let target = new URL(defaultBase);
+  if (custom) {
+    try {
+      const parsed = new URL(custom, window.location.href);
+      const isWsScheme = parsed.protocol === 'ws:' || parsed.protocol === 'wss:';
+      const isSameHost = parsed.host === window.location.host;
+      const isLoopback = LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+      if (isWsScheme && (isSameHost || isLoopback)) {
+        target = parsed;
+      } else {
+        console.warn('[wezterm-web] Ignoring untrusted ?ws= target:', parsed.origin);
+      }
+    } catch {
+      console.warn('[wezterm-web] Ignoring malformed ?ws= parameter');
+    }
+  }
+
+  target.searchParams.set('cols', String(cols));
+  target.searchParams.set('rows', String(rows));
+  return target.toString();
 }
 
 async function main() {
@@ -60,11 +81,24 @@ async function main() {
 
   await loadConfiguredFonts(localConfig?.fontFaces);
 
+  const params = new URLSearchParams(window.location.search);
+  const allowOsc52 = params.get('osc52') === '1';
+
   const opts: ITerminalOptions = {
     fontSize: 14,
     cursorBlink: false,
     cursorStyle: 'block',
     scrollback: 5000,
+    allowOsc52,
+    onBeforePaste: (text, bracketedPasteActive) => {
+      if (!bracketedPasteActive && /[\r\n]/.test(text)) {
+        const ok = window.confirm(
+          'Bracketed paste is inactive. Pasting multi-line text may execute commands immediately. Continue?',
+        );
+        if (!ok) return false;
+      }
+      return text;
+    },
     ...(localConfig?.terminalOptions ?? {}),
   };
 
@@ -116,15 +150,18 @@ async function main() {
   });
 
   term.onTitleChange((title) => {
-    document.title = title || 'wezterm-web';
+    document.title = title ? title.slice(0, 128) : 'wezterm-web';
   });
 
-  term.onClipboard((text) => {
-    navigator.clipboard?.writeText(text).catch(() => {});
-  });
+  if (allowOsc52) {
+    term.onClipboard((text) => {
+      navigator.clipboard?.writeText(text).catch(() => {});
+    });
+  }
 
   let ws: WebSocket | null = null;
   let waitingToReconnect = false;
+  const wsToken = localConfig?.wsToken || null;
 
   const sendResize = (cols: number, rows: number) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -143,7 +180,8 @@ async function main() {
   const connect = () => {
     waitingToReconnect = false;
     const url = buildWsUrl(term.cols, term.rows);
-    const socket = new WebSocket(url);
+    const protocols = wsToken ? [`wezterm-token.${wsToken}`] : [];
+    const socket = protocols.length > 0 ? new WebSocket(url, protocols) : new WebSocket(url);
     socket.binaryType = 'arraybuffer';
     ws = socket;
 

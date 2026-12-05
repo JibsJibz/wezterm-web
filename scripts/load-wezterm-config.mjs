@@ -7,9 +7,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,13 +44,16 @@ function loadBuiltinSchemes() {
  * Minimal TOML color scheme parser for custom `~/.config/wezterm/colors/<name>.toml` files.
  */
 function loadCustomTomlScheme(configDir, schemeName) {
-  const colorsDir = join(configDir, 'colors');
+  if (typeof schemeName !== 'string' || schemeName.length === 0 || schemeName.length > 128) {
+    return null;
+  }
+  const colorsDir = resolve(configDir, 'colors');
   if (!existsSync(colorsDir)) return null;
   const candidates = [
-    join(colorsDir, `${schemeName}.toml`),
-    join(colorsDir, `${schemeName.toLowerCase().replace(/\s+/g, '-')}.toml`),
-    join(colorsDir, `${schemeName.toLowerCase().replace(/\s+/g, '_')}.toml`),
-  ];
+    resolve(colorsDir, `${schemeName}.toml`),
+    resolve(colorsDir, `${schemeName.toLowerCase().replace(/\s+/g, '-')}.toml`),
+    resolve(colorsDir, `${schemeName.toLowerCase().replace(/\s+/g, '_')}.toml`),
+  ].filter((p) => p.startsWith(colorsDir + sep));
   const file = candidates.find((p) => existsSync(p));
   if (!file) return null;
 
@@ -297,10 +300,25 @@ function resolveFontFamilies(fontSpec) {
   return [];
 }
 
+function escapeFontconfigValue(value) {
+  return value.replace(/[\\:=,-]/g, (ch) => `\\${ch}`);
+}
+
+function escapeCssFontFamily(family) {
+  return family.replace(/[\r\n\0]/g, '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
 function matchLocalFontFile(family, extraPattern = '') {
+  if (typeof family !== 'string' || family.trim().length === 0 || family.length > 128) {
+    return null;
+  }
+  if (/[\x00-\x1f\x7f]/.test(family)) {
+    return null;
+  }
   try {
-    const query = extraPattern ? `${family}:${extraPattern}` : family;
-    const out = execFileSync('fc-match', ['-f', '%{family}|%{file}\n', query], {
+    const safeFamily = escapeFontconfigValue(family.trim());
+    const query = extraPattern ? `${safeFamily}:${extraPattern}` : safeFamily;
+    const out = execFileSync('fc-match', ['-f', '%{family}|%{file}\n', '--', query], {
       encoding: 'utf8',
       timeout: 1500,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -412,10 +430,14 @@ function normalizePadding(pad) {
   };
 }
 
+let cachedConfig = null;
+let cachedConfigKey = null;
+
 /**
  * Loads and resolves `~/.config/wezterm/` into a ready-to-use config object.
+ * Results are cached by config file path and mtime to avoid re-executing Lua on every request.
  */
-export function loadLocalWezTermConfig() {
+export function loadLocalWezTermConfig({ forceReload = false } = {}) {
   const xdgConfig = process.env.XDG_CONFIG_HOME || join(homedir(), '.config');
   const configDir = process.env.WEZTERM_CONFIG_DIR || join(xdgConfig, 'wezterm');
   const configFile =
@@ -425,6 +447,8 @@ export function loadLocalWezTermConfig() {
       : join(homedir(), '.wezterm.lua'));
 
   if (!existsSync(configFile)) {
+    cachedConfig = null;
+    cachedConfigKey = null;
     return {
       found: false,
       configFile,
@@ -435,6 +459,16 @@ export function loadLocalWezTermConfig() {
       defaultProg: null,
       env: {},
     };
+  }
+
+  let cacheKey = configFile;
+  try {
+    cacheKey = `${configFile}:${statSync(configFile).mtimeMs}`;
+  } catch {
+    // ignore stat errors
+  }
+  if (!forceReload && cachedConfig && cachedConfigKey === cacheKey) {
+    return cachedConfig;
   }
 
   const raw = evalLuaConfig(configDir, configFile);
@@ -460,7 +494,7 @@ export function loadLocalWezTermConfig() {
 
   const fontFamily =
     families.length > 0
-      ? [...families.map((f) => `'${f}'`), 'monospace'].join(', ')
+      ? [...families.map((f) => `'${escapeCssFontFamily(f)}'`), 'monospace'].join(', ')
       : undefined;
 
   // WezTerm's font_size is in typographic points (pt); CSS Canvas uses 96 DPI px (1pt = 96/72 px)
@@ -482,7 +516,7 @@ export function loadLocalWezTermConfig() {
     cursorBlink,
   };
 
-  return {
+  const resolved = {
     found: true,
     configFile,
     configDir,
@@ -499,6 +533,9 @@ export function loadLocalWezTermConfig() {
         ? raw.set_environment_variables
         : {},
   };
+  cachedConfig = resolved;
+  cachedConfigKey = cacheKey;
+  return resolved;
 }
 
 // Allow running directly from CLI to inspect resolved config

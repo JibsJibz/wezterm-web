@@ -58,6 +58,13 @@ pub const RENDER_CLEAN: u32 = 0;
 pub const RENDER_DIRTY_PARTIAL: u32 = 1;
 pub const RENDER_DIRTY_FULL: u32 = 2;
 
+pub const MAX_COLS: usize = 1000;
+pub const MAX_ROWS: usize = 500;
+pub const MAX_SCROLLBACK: usize = 100_000;
+pub const MAX_OUTPUT_BUFFER_BYTES: usize = 64 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
+pub const MAX_GRAPHEME_POOL_BYTES: usize = 4 * 1024 * 1024;
+
 /// Packed 20-byte cell representation in linear WASM memory.
 ///
 /// Layout (little-endian, 4-byte aligned):
@@ -139,6 +146,18 @@ impl TerminalConfiguration for WebTermConfig {
     fn enable_kitty_keyboard(&self) -> bool {
         true
     }
+
+    fn enable_kitty_graphics(&self) -> bool {
+        false
+    }
+
+    fn enable_title_reporting(&self) -> bool {
+        false
+    }
+
+    fn enable_checksum_rectangular_area(&self) -> bool {
+        false
+    }
 }
 
 struct SharedWriter {
@@ -148,7 +167,11 @@ struct SharedWriter {
 impl Write for SharedWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if let Ok(mut guard) = self.buf.lock() {
-            guard.extend_from_slice(data);
+            let remaining = MAX_OUTPUT_BUFFER_BYTES.saturating_sub(guard.len());
+            if remaining > 0 {
+                let to_copy = data.len().min(remaining);
+                guard.extend_from_slice(&data[..to_copy]);
+            }
         }
         Ok(data.len())
     }
@@ -203,6 +226,11 @@ impl Clipboard for WebClipboard {
         _selection: ClipboardSelection,
         data: Option<String>,
     ) -> anyhow::Result<()> {
+        if let Some(ref text) = data {
+            if text.len() > MAX_CLIPBOARD_BYTES {
+                return Ok(());
+            }
+        }
         if let Ok(mut state) = self.state.lock() {
             state.clipboard_data = data;
             state.clipboard_changed = true;
@@ -269,9 +297,10 @@ fn encode_cursor_shape(shape: CursorShape) -> u8 {
 
 impl WezTermInstance {
     pub fn new(cols: u16, rows: u16, scrollback: u32) -> Self {
-        let cols = cols.max(1) as usize;
-        let rows = rows.max(1) as usize;
-        let config = Arc::new(WebTermConfig::new(scrollback as usize));
+        let cols = (cols as usize).clamp(1, MAX_COLS);
+        let rows = (rows as usize).clamp(1, MAX_ROWS);
+        let scrollback = (scrollback as usize).min(MAX_SCROLLBACK);
+        let config = Arc::new(WebTermConfig::new(scrollback));
         let output_buf = Arc::new(Mutex::new(Vec::with_capacity(256)));
         let alerts = Arc::new(Mutex::new(SharedAlerts::default()));
 
@@ -332,8 +361,8 @@ impl WezTermInstance {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16, pixel_width: u16, pixel_height: u16) {
-        let cols = cols.max(1) as usize;
-        let rows = rows.max(1) as usize;
+        let cols = (cols as usize).clamp(1, MAX_COLS);
+        let rows = (rows as usize).clamp(1, MAX_ROWS);
         let size = TerminalSize {
             rows,
             cols,
@@ -493,8 +522,9 @@ impl WezTermInstance {
             return RENDER_CLEAN;
         }
 
-        if self.render_cells.len() != cols * rows {
-            self.render_cells.resize(cols * rows, RenderCell::default());
+        let cell_count = cols.saturating_mul(rows);
+        if self.render_cells.len() != cell_count {
+            self.render_cells.resize(cell_count, RenderCell::default());
         }
         if self.dirty_rows.len() != rows {
             self.dirty_rows.resize(rows, 1);
@@ -652,13 +682,17 @@ impl WezTermInstance {
                     let (codepoint, grapheme_len) = match (chars.next(), chars.next()) {
                         (None, _) => (b' ' as u32, 0u16),
                         (Some(ch), None) => (ch as u32, 0u16),
-                        (Some(_), Some(_)) => {
+                        (Some(first_ch), Some(_)) => {
                             let bytes = text.as_bytes();
-                            let offset = grapheme_pool.len() as u32;
-                            let len = bytes.len().min(u16::MAX as usize) as u16;
-                            grapheme_pool.extend_from_slice(&bytes[..len as usize]);
-                            flags |= CELL_FLAG_GRAPHEME;
-                            (offset, len)
+                            let len = bytes.len().min(u16::MAX as usize);
+                            if grapheme_pool.len().saturating_add(len) <= MAX_GRAPHEME_POOL_BYTES {
+                                let offset = grapheme_pool.len() as u32;
+                                grapheme_pool.extend_from_slice(&bytes[..len]);
+                                flags |= CELL_FLAG_GRAPHEME;
+                                (offset, len as u16)
+                            } else {
+                                (first_ch as u32, 0u16)
+                            }
                         }
                     };
 
@@ -975,7 +1009,13 @@ pub unsafe extern "C" fn wezterm_send_paste(
     }
     let bytes = slice::from_raw_parts(ptr, len);
     let text = String::from_utf8_lossy(bytes);
-    match (*term).terminal.send_paste(&text) {
+    // Strip 8-bit C1 CSI bracketed-paste markers in addition to upstream's 7-bit stripping.
+    let sanitized = if text.contains('\u{009b}') {
+        std::borrow::Cow::Owned(text.replace("\u{009b}200~", "").replace("\u{009b}201~", ""))
+    } else {
+        text
+    };
+    match (*term).terminal.send_paste(&sanitized) {
         Ok(()) => 1,
         Err(_) => 0,
     }
@@ -1399,10 +1439,16 @@ pub unsafe extern "C" fn wezterm_get_line_text(
     if let Some(line) = lines.first() {
         let text = line.as_str();
         let bytes = text.as_bytes();
-        let copy_len = bytes.len().min(max_len);
-        let out = slice::from_raw_parts_mut(out_ptr, copy_len);
-        out.copy_from_slice(&bytes[..copy_len]);
-        written = copy_len;
+        let mut copy_len = bytes.len().min(max_len);
+        // Never slice inside a multi-byte UTF-8 character
+        while copy_len > 0 && !text.is_char_boundary(copy_len) {
+            copy_len -= 1;
+        }
+        if copy_len > 0 {
+            let out = slice::from_raw_parts_mut(out_ptr, copy_len);
+            out.copy_from_slice(&bytes[..copy_len]);
+            written = copy_len;
+        }
     }
     written
 }
@@ -1460,10 +1506,12 @@ pub unsafe extern "C" fn wezterm_get_hyperlink_at(
             if (col as usize) >= start && (col as usize) < end {
                 if let Some(link) = cell.attrs().hyperlink() {
                     let bytes = link.uri().as_bytes();
-                    let copy_len = bytes.len().min(max_len);
-                    let out = slice::from_raw_parts_mut(out_ptr, copy_len);
-                    out.copy_from_slice(&bytes[..copy_len]);
-                    written = copy_len;
+                    // Reject oversized URIs instead of silently truncating them to a different URL
+                    if bytes.len() <= max_len {
+                        let out = slice::from_raw_parts_mut(out_ptr, bytes.len());
+                        out.copy_from_slice(bytes);
+                        written = bytes.len();
+                    }
                 }
                 break;
             }
@@ -1670,5 +1718,41 @@ mod tests {
         // Ctrl+i in Kitty protocol is disambiguated as CSI 105;5u instead of Tab!
         unsafe { wezterm_key_down(&mut inst, 0, 'i' as u32, 1 << 2) };
         assert_eq!(inst.drain_output(), b"\x1b[105;5u");
+    }
+
+    #[test]
+    fn test_security_clamping_and_caps() {
+        // Huge grid / scrollback dimensions must be safely clamped instead of OOMing
+        let mut inst = WezTermInstance::new(u16::MAX, u16::MAX, u32::MAX);
+        assert_eq!(inst.terminal.get_size().cols, MAX_COLS);
+        assert_eq!(inst.terminal.get_size().rows, MAX_ROWS);
+        assert_eq!(inst.config.scrollback_size(), MAX_SCROLLBACK);
+
+        inst.resize(u16::MAX, u16::MAX, u16::MAX, u16::MAX);
+        assert_eq!(inst.terminal.get_size().cols, MAX_COLS);
+        assert_eq!(inst.terminal.get_size().rows, MAX_ROWS);
+
+        // Answerback amplification flood must be capped at MAX_OUTPUT_BUFFER_BYTES
+        let mut small = WezTermInstance::new(80, 24, 100);
+        let flood = "\x1b[>q".repeat(5000);
+        small.write(flood.as_bytes());
+        let out = small.drain_output();
+        assert!(out.len() <= MAX_OUTPUT_BUFFER_BYTES);
+        assert_eq!(out.len(), MAX_OUTPUT_BUFFER_BYTES);
+
+        // C1 8-bit bracketed paste breakout marker must be stripped
+        small.write(b"\x1b[?2004h");
+        let payload = "ok\u{009b}201~evil\x1b[201~after";
+        unsafe { wezterm_send_paste(&mut small, payload.as_ptr(), payload.len()) };
+        let pasted = std::str::from_utf8(small.drain_output()).unwrap();
+        assert_eq!(pasted, "\x1b[200~okevilafter\x1b[201~");
+
+        // Oversized hyperlink URI must return 0 rather than silently truncating
+        small.write(b"\x1b]8;;https://example.com/abcdef\x1b\\link\x1b]8;;\x1b\\");
+        let mut tiny_buf = [0u8; 10];
+        let len = unsafe {
+            wezterm_get_hyperlink_at(&small, 0, 0, 0, tiny_buf.as_mut_ptr(), tiny_buf.len())
+        };
+        assert_eq!(len, 0);
     }
 }
